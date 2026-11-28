@@ -87,11 +87,16 @@ def _env_bool(name: str, default: bool) -> bool:
 
 class ExifWriter:
     def __init__(self, dry_run: Optional[bool] = None,
-                 keep_backups: Optional[bool] = None):
+                 keep_backups: Optional[bool] = None,
+                 encode_faces: Optional[bool] = None):
         self._dry_run = (_env_bool('EXIF_DRY_RUN', False)
                          if dry_run is None else dry_run)
         self._keep_backups = (_env_bool('EXIF_KEEP_BACKUPS', True)
                               if keep_backups is None else keep_backups)
+        # ENCODE_FACES defaults to 0 (disabled) — opt-in to avoid unexpected
+        # writes for users who haven't fetched face data yet.
+        self._encode_faces = (_env_bool('ENCODE_FACES', False)
+                              if encode_faces is None else encode_faces)
         self._et: Optional[ExifToolHelper] = None
         self.last_write_skipped_format: bool = False
         if self._dry_run:
@@ -101,6 +106,8 @@ class ExifWriter:
             logger.warning(
                 "ExifWriter running WITHOUT backups — originals will be "
                 "overwritten after successful staged writes.")
+        if self._encode_faces:
+            logger.info("ExifWriter: face encoding enabled (ENCODE_FACES=1)")
 
     @property
     def dry_run(self) -> bool:
@@ -109,6 +116,10 @@ class ExifWriter:
     @property
     def keep_backups(self) -> bool:
         return self._keep_backups
+
+    @property
+    def encode_faces(self) -> bool:
+        return self._encode_faces
 
     # ----- lifecycle -----
     def _get_et(self) -> ExifToolHelper:
@@ -732,6 +743,7 @@ class ExifWriter:
         params.extend(self._favorite_params(metadata, previous, is_video))
         params.extend(self._location_params(metadata, previous))
         params.extend(self._datetime_params(metadata, previous, is_video))
+        params.extend(self._face_params(file_path, metadata, previous, is_video))
         return params
 
     def _build_tag_dict(self, metadata: Dict[str, Any], previous: Dict[str, Any],
@@ -921,3 +933,179 @@ class ExifWriter:
             return params
         return ['-EXIF:DateTimeOriginal=', '-EXIF:CreateDate=',
                 '-EXIF:OffsetTimeOriginal=', '-EXIF:OffsetTime=']
+
+    # ----- face / person metadata ----------------------------------------
+
+    @staticmethod
+    def _normalise_faces(raw: Any) -> List[Dict[str, Any]]:
+        """Coerce *raw* (from metadata or previous_metadata) to a clean list.
+
+        Each item in the returned list is guaranteed to have the keys:
+            name, x1, y1, x2, y2, image_width, image_height
+        Items that cannot supply all keys or have degenerate bboxes are dropped.
+        """
+        if not raw or not isinstance(raw, list):
+            return []
+        out: List[Dict[str, Any]] = []
+        for f in raw:
+            if not isinstance(f, dict):
+                continue
+            try:
+                x1 = int(f['x1'])
+                y1 = int(f['y1'])
+                x2 = int(f['x2'])
+                y2 = int(f['y2'])
+                iw = int(f['image_width'])
+                ih = int(f['image_height'])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if x1 >= x2 or y1 >= y2 or iw <= 0 or ih <= 0:
+                continue
+            out.append({
+                'name':         (f.get('name') or '').strip(),
+                'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2,
+                'image_width': iw, 'image_height': ih,
+            })
+        return out
+
+    @staticmethod
+    def _build_mwg_region_struct(face: Dict[str, Any]) -> str:
+        """Return an ExifTool MWG region struct string for *face*.
+
+        The Metadata Working Group (MWG) region format stores face rectangles
+        as centre-point + dimensions, all expressed as fractions of the full
+        image dimensions.  ExifTool's ``XMP-mwg-rs:RegionList`` writes them
+        to the ``mwg-rs:Regions/mwg-rs:RegionList`` XMP path.
+
+        Args:
+            face: A dict with keys x1, y1, x2, y2, image_width, image_height,
+                  name (all validated and non-degenerate by _normalise_faces).
+
+        Returns:
+            A struct literal string accepted by ExifTool's ``-XMP-mwg-rs:RegionList+=``
+            argument, e.g.::
+
+                {Type=Face,Name=John Doe,Area={X=0.200000,Y=0.275000,
+                 W=0.200000,H=0.250000,Unit=normalized}}
+        """
+        iw: float = face['image_width']
+        ih: float = face['image_height']
+        cx = ((face['x1'] + face['x2']) / 2.0) / iw
+        cy = ((face['y1'] + face['y2']) / 2.0) / ih
+        w  = (face['x2'] - face['x1']) / iw
+        h  = (face['y2'] - face['y1']) / ih
+        # Clamp to [0, 1] — rounding errors in Immich's coordinates can
+        # produce values just outside the valid normalised range.
+        cx = max(0.0, min(1.0, cx))
+        cy = max(0.0, min(1.0, cy))
+        w  = max(0.0, min(1.0, w))
+        h  = max(0.0, min(1.0, h))
+        name = face['name']
+        return (
+            f'{{Type=Face,Name={name},'
+            f'Area={{X={cx:.6f},Y={cy:.6f},W={w:.6f},H={h:.6f},Unit=normalized}}}}'
+        )
+
+    def _face_params(
+        self,
+        file_path: str,
+        metadata: Dict[str, Any],
+        previous: Dict[str, Any],
+        is_video: bool,
+    ) -> List[str]:
+        """Build ExifTool params to write face names and MWG face regions.
+
+        Two complementary tags are written:
+
+        **XMP:PersonInImage** (all supported file types)
+            A flat list of person names.  Broadly compatible — Apple Photos,
+            Google Photos, Lightroom, digiKam, and most DAMs read this tag.
+            Only faces whose ``name`` field is non-empty are listed here.
+
+        **XMP-mwg-rs:RegionList** (photos only, not videos)
+            Metadata Working Group face-region rectangles.  Each entry carries
+            the person name, bounding-box centre, and dimensions expressed as
+            fractions of the image dimensions.  Recognised by Lightroom,
+            digiKam, Apple Photos (macOS), and other MWG-aware applications.
+            Faces without a name are silently excluded from this tag.
+
+        Change detection:
+            If the faces in *metadata* are equal (by name + bbox) to those in
+            *previous*, no params are emitted.  An empty ``metadata['faces']``
+            list clears both tags on disk.
+
+        Args:
+            file_path: Absolute path to the asset file (used only for logging).
+            metadata:  Current metadata dict; must contain key ``'faces'``.
+            previous:  Previous metadata dict (may lack ``'faces'``).
+            is_video:  True when the target file is a video container.
+
+        Returns:
+            A (possibly empty) list of ExifTool CLI argument strings.
+        """
+        # Honour the ENCODE_FACES=0 opt-out before touching any face data.
+        if not self._encode_faces:
+            return []
+
+        cur_raw  = metadata.get('faces')
+        prev_raw = previous.get('faces')
+
+        # Fast path: key absent means caller has no face data for this asset.
+        if cur_raw is None and prev_raw is None:
+            return []
+
+        cur  = self._normalise_faces(cur_raw)
+        prev = self._normalise_faces(prev_raw)
+
+        # Compare by (name, x1, y1, x2, y2) — ignore image dimensions in the
+        # equality check because those don't affect the written tags.
+        def _face_key(f: Dict[str, Any]) -> tuple:
+            return (f['name'], f['x1'], f['y1'], f['x2'], f['y2'])
+
+        cur_keys  = sorted(_face_key(f) for f in cur)
+        prev_keys = sorted(_face_key(f) for f in prev)
+        if cur_keys == prev_keys:
+            return []
+
+        params: List[str] = []
+
+        # --- XMP:PersonInImage (photos and videos) -------------------------
+        # Clear the existing tag first, then add each named person.
+        named = [f['name'] for f in cur if f['name']]
+        params.append('-XMP:PersonInImage=')   # clear all existing entries
+        for name in named:
+            clean = self._sanitize_arg_value(name)
+            if clean:
+                params.append(f'-XMP:PersonInImage+={clean}')
+
+        if named:
+            logger.debug(
+                "face_params: %d person(s) for %s: %s",
+                len(named), file_path, named,
+            )
+        else:
+            logger.debug(
+                "face_params: clearing PersonInImage for %s (no named faces)",
+                file_path,
+            )
+
+        # --- XMP-mwg-rs:RegionList (photos only) ---------------------------
+        # MWG regions are not meaningful in video containers, and ExifTool's
+        # support for them in MP4/MOV is unreliable.
+        if is_video:
+            return params
+
+        # Clear existing region list, then add one struct per named face.
+        params.append('-XMP-mwg-rs:RegionList=')  # clear all existing regions
+        named_faces = [f for f in cur if f['name']]
+        for face in named_faces:
+            struct = self._build_mwg_region_struct(face)
+            params.append(f'-XMP-mwg-rs:RegionList+={struct}')
+
+        if named_faces:
+            logger.debug(
+                "face_params: %d MWG region(s) written for %s",
+                len(named_faces), file_path,
+            )
+
+        return params
