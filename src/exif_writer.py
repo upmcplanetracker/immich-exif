@@ -12,11 +12,17 @@
 #   * Non-.webp files containing RIFF/WebP data are skipped with a warning.
 #   * Format mismatches or corrupt file headers rejected by ExifTool are
 #     reported as skipped-unwriteable so they do not stall sync progress.
+#   * last_write_modified_file is True only when bytes at file_path changed;
+#     only then should callers run update_immich_checksum().
+#   * update_immich_checksum() only rewrites content-SHA-1 checksums
+#     (never path-based external-library ones) and adapts to the
+#     `asset` / legacy `assets` table name.
 import hashlib
 import logging
 import os
 import shutil
 import tempfile
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -77,6 +83,33 @@ VIDEO_EXTENSIONS = {
 
 HEIC_FAMILY_EXTENSIONS = {'.heic', '.heif', '.hif'}
 
+# Immich renamed `assets` -> `asset` in migration 1752267649968-StandardizeNames
+# (July 2025). Prefer the current name; fall back to the legacy one.
+_IMMICH_ASSET_TABLES = ('asset', 'assets')
+
+# integrity_report.type value Immich uses for content-hash mismatches.
+_IMMICH_CHECKSUM_MISMATCH_REPORT = 'checksum_mismatch'
+
+# Postgres SQLSTATE for unique_violation.
+_PG_UNIQUE_VIOLATION = '23505'
+
+
+@dataclass(frozen=True)
+class _ChecksumSchema:
+    """Facts about the live Immich schema needed to update asset checksums.
+
+    Attributes:
+        table: ``asset`` (current) or ``assets`` (pre-July-2025).
+        eligible_sql: SQL predicate selecting assets whose checksum is a
+            SHA-1 of the file contents. Assets with path-based checksums
+            (external libraries) must never get a content hash written.
+        has_integrity_report: Whether the ``integrity_report`` table exists,
+            so stale ``checksum_mismatch`` rows can be cleared.
+    """
+    table: str
+    eligible_sql: str
+    has_integrity_report: bool
+
 
 def _env_bool(name: str, default: bool) -> bool:
     v = os.environ.get(name)
@@ -99,6 +132,15 @@ class ExifWriter:
                               if encode_faces is None else encode_faces)
         self._et: Optional[ExifToolHelper] = None
         self.last_write_skipped_format: bool = False
+        # True only when the most recent write_metadata() call changed the
+        # bytes of the target file (so its Immich checksum is now stale).
+        self.last_write_modified_file: bool = False
+        # Internal: whether the last _perform_write_passes() run changed the
+        # file it was given (which may be a staging copy, not the original).
+        self._last_passes_modified: bool = False
+        # Cached Immich DB schema facts for checksum updates (see
+        # _resolve_checksum_schema). Schemas do not change mid-run.
+        self._checksum_schema: Optional[_ChecksumSchema] = None
         if self._dry_run:
             logger.warning(
                 "ExifWriter running in DRY-RUN mode — no files will be modified.")
@@ -230,6 +272,7 @@ class ExifWriter:
     def write_metadata(self, file_path: str, metadata: Dict[str, Any],
                        previous_metadata: Optional[Dict[str, Any]] = None) -> bool:
         self.last_write_skipped_format = False
+        self.last_write_modified_file = False
 
         if not self.is_supported_file(file_path):
             # Unsupported extension (e.g. .bmp) — not an error, just a skip.
@@ -282,9 +325,13 @@ class ExifWriter:
                 file_path, params, tag_dict
             )
 
-        return self._perform_write_passes(
+        ok = self._perform_write_passes(
             file_path, params, tag_dict, force_overwrite=not self._keep_backups
         )
+        # A failed second pass can follow a successful first pass, so the
+        # file may have changed even when ok is False.
+        self.last_write_modified_file = self._last_passes_modified
+        return ok
 
     # ----- Immich checksum repair -----
 
@@ -328,44 +375,122 @@ class ExifWriter:
             f"@{host}:{port}/{_urlquote(dbname, safe='')}"
         )
 
+    def _resolve_checksum_schema(self, conn) -> Optional[_ChecksumSchema]:
+        """Inspect the connected Immich database once and cache the result.
+
+        Handles three schema generations:
+
+        * current: table ``asset`` with ``"checksumAlgorithm"`` (``sha1`` or
+          ``sha1-path``) — only ``sha1`` rows are eligible.
+        * mid-2025 → 2026: table ``asset`` without ``"checksumAlgorithm"`` —
+          external-library assets were always path-hashed, so only
+          ``"isExternal" = false`` rows are eligible.
+        * pre-July-2025: table ``assets`` — same ``isExternal`` rule.
+
+        Returns:
+            The schema facts, or ``None`` if no asset table is visible on the
+            connection's ``search_path``.
+        """
+        if self._checksum_schema is not None:
+            return self._checksum_schema
+
+        # Wrapped in transaction() so that on a non-autocommit connection the
+        # catalog reads do not leave an implicit transaction open (which
+        # would turn the caller's later transaction() into a savepoint that
+        # never commits).
+        with conn.transaction(), conn.cursor() as cur:
+            table: Optional[str] = None
+            for candidate in _IMMICH_ASSET_TABLES:
+                cur.execute("SELECT to_regclass(%s) IS NOT NULL", (candidate,))
+                if cur.fetchone()[0]:
+                    table = candidate
+                    break
+            if table is None:
+                return None
+
+            cur.execute(
+                "SELECT attname FROM pg_attribute "
+                "WHERE attrelid = to_regclass(%s) AND attnum > 0 "
+                "AND NOT attisdropped",
+                (table,),
+            )
+            columns = {row[0] for row in cur.fetchall()}
+
+            cur.execute("SELECT to_regclass('integrity_report') IS NOT NULL")
+            has_integrity_report = bool(cur.fetchone()[0])
+
+        if 'checksumAlgorithm' in columns:
+            eligible_sql = "\"checksumAlgorithm\" = 'sha1'"
+        else:
+            eligible_sql = '"isExternal" = false'
+
+        self._checksum_schema = _ChecksumSchema(
+            table=table,
+            eligible_sql=eligible_sql,
+            has_integrity_report=has_integrity_report,
+        )
+        logger.debug("Immich checksum schema resolved: %s", self._checksum_schema)
+        return self._checksum_schema
+
+    @staticmethod
+    def _sha1_file(file_path: str) -> str:
+        """Return the hex SHA-1 of *file_path*'s full contents.
+
+        Matches Immich, which stores ``sha1(file bytes)`` in ``asset.checksum``
+        for uploaded assets (``checksumAlgorithm = 'sha1'``).
+        """
+        sha1 = hashlib.sha1(usedforsecurity=False)
+        with open(file_path, 'rb') as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b''):
+                sha1.update(chunk)
+        return sha1.hexdigest()
+
     def update_immich_checksum(
         self,
         file_path: str,
         asset_id: str,
         db_conn=None,
     ) -> bool:
-        """Recompute the SHA-1 of *file_path* and patch Immich's asset.checksum.
+        """Recompute the SHA-1 of *file_path* and patch Immich's asset checksum.
 
         Writing EXIF data changes the file's bytes, which invalidates the
-        checksum stored in Immich's database and causes mismatch errors under
-        Administration → Maintenance → Checksum mismatches.  Call this
-        immediately after a successful :meth:`write_metadata` to keep the DB
-        in sync.
+        checksum stored in Immich's database. Immich's integrity job
+        (Administration → integrity reports) then flags the asset as a
+        ``checksum_mismatch``. Call this only after :meth:`write_metadata`
+        when :attr:`last_write_modified_file` is True.
+
+        Behaviour:
+            * Only assets whose checksum is a content SHA-1 are touched.
+              External-library assets with path-based checksums are skipped.
+            * If the stored checksum already matches, nothing is written, so
+              ``updatedAt``/``updateId`` are not bumped (avoids mobile-sync
+              churn).
+            * Any ``checksum_mismatch`` integrity report for the asset is
+              deleted in the same transaction, when that table exists.
+
+        Transactions:
+            The work runs inside ``conn.transaction()``. On an owned,
+            autocommit or idle connection it is committed before returning.
+            If *db_conn* already has an open transaction, a savepoint is used
+            and **the caller must commit**; the caller's other work is never
+            committed or rolled back by this method.
 
         Args:
             file_path:
                 Absolute path to the file that was just written.
             asset_id:
-                Immich asset UUID — the ``id`` column in the ``assets`` table.
+                Immich asset UUID (``asset.id``).
             db_conn:
-                An open ``psycopg.Connection`` (v3).  When *None* a
-                short-lived connection is opened using credentials assembled
-                from the standard Immich env vars (``DB_USERNAME``,
-                ``DB_PASSWORD``, ``DB_HOSTNAME``, ``DB_DATABASE_NAME``,
-                ``DB_PORT``) and closed before returning.  Pass a shared
-                connection from the caller to avoid reconnecting on every
-                asset — the method manages its own cursor and commit.
+                An open ``psycopg.Connection`` (v3). When *None* a
+                short-lived connection is opened from the standard Immich env
+                vars (``DB_USERNAME``, ``DB_PASSWORD``, ``DB_HOSTNAME``,
+                ``DB_DATABASE_NAME``, ``DB_PORT``) and closed before returning.
+                Pass a shared connection to avoid reconnecting per asset.
 
         Returns:
-            ``True``  — checksum column updated (or dry-run logged).
-            ``False`` — skipped or failed; details logged at WARNING / ERROR.
-
-        Environment variables (when *db_conn* is None):
-            ``DB_USERNAME``       Postgres user     (default: ``postgres``)
-            ``DB_PASSWORD``       Postgres password (required)
-            ``DB_HOSTNAME``       Postgres host     (default: ``immich-postgres``)
-            ``DB_DATABASE_NAME``  Database name     (default: ``immich``)
-            ``DB_PORT``           Postgres port     (default: ``5432``)
+            ``True``  — checksum now matches the file (updated, already
+            current, or dry-run logged).
+            ``False`` — skipped or failed; reason logged.
         """
         if not asset_id:
             logger.warning(
@@ -374,13 +499,8 @@ class ExifWriter:
             )
             return False
 
-        # --- compute new SHA-1 from the modified file ---
         try:
-            sha1 = hashlib.sha1(usedforsecurity=False)
-            with open(file_path, 'rb') as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b''):
-                    sha1.update(chunk)
-            sha1_hex = sha1.hexdigest()
+            sha1_hex = self._sha1_file(file_path)
         except OSError as exc:
             logger.error(
                 "update_immich_checksum: cannot read %s to compute hash: %s",
@@ -390,14 +510,12 @@ class ExifWriter:
 
         if self._dry_run:
             logger.info(
-                "[DRY RUN] Would UPDATE assets SET checksum = decode('%s', 'hex') "
-                "WHERE id = '%s'  (file: %s)",
-                sha1_hex, asset_id, file_path,
+                "[DRY RUN] Would set Immich checksum of asset %s to %s "
+                "(file: %s)",
+                asset_id, sha1_hex, file_path,
             )
             return True
 
-        # --- update the database ---
-        sql = "UPDATE assets SET checksum = decode(%s, 'hex') WHERE id = %s"
         owned_conn = False
         conn = db_conn
         try:
@@ -423,39 +541,25 @@ class ExifWriter:
                     )
                     return False
 
-                conn = psycopg.connect(dsn)
+                conn = psycopg.connect(dsn, autocommit=True)
                 owned_conn = True
 
-            with conn.cursor() as cur:
-                cur.execute(sql, (sha1_hex, asset_id))
-                rows = cur.rowcount
-
-            conn.commit()
-
-            if rows == 0:
-                logger.warning(
-                    "update_immich_checksum: UPDATE matched 0 rows — "
-                    "asset_id %s may not exist in the database (file: %s)",
-                    asset_id, file_path,
-                )
-                return False
-
-            logger.info(
-                "Immich checksum updated: asset=%s sha1=%s file=%s",
-                asset_id, sha1_hex, file_path,
-            )
-            return True
+            return self._apply_checksum_update(conn, file_path, asset_id, sha1_hex)
 
         except Exception as exc:
-            logger.error(
-                "update_immich_checksum: DB update failed for asset %s "
-                "(file: %s): %s",
-                asset_id, file_path, exc,
-            )
-            try:
-                conn.rollback()
-            except Exception:
-                pass
+            if getattr(exc, 'sqlstate', None) == _PG_UNIQUE_VIOLATION:
+                logger.warning(
+                    "update_immich_checksum: another asset owned by the same "
+                    "user already has checksum %s (identical file content); "
+                    "asset %s left unchanged (file: %s)",
+                    sha1_hex, asset_id, file_path,
+                )
+            else:
+                logger.error(
+                    "update_immich_checksum: DB update failed for asset %s "
+                    "(file: %s): %s",
+                    asset_id, file_path, exc,
+                )
             return False
 
         finally:
@@ -464,6 +568,87 @@ class ExifWriter:
                     conn.close()
                 except Exception:
                     pass
+
+    def _apply_checksum_update(
+        self, conn, file_path: str, asset_id: str, sha1_hex: str
+    ) -> bool:
+        """Run the checksum UPDATE (and report cleanup) in one transaction.
+
+        Raises:
+            Any database error; :meth:`update_immich_checksum` handles it.
+            The ``conn.transaction()`` block has already rolled back (or
+            released its savepoint) by the time the error propagates.
+        """
+        schema = self._resolve_checksum_schema(conn)
+        if schema is None:
+            logger.error(
+                "update_immich_checksum: no Immich asset table (%s) found on "
+                "this connection; is it pointed at the Immich database?",
+                ' / '.join(_IMMICH_ASSET_TABLES),
+            )
+            return False
+
+        # Table name and predicate come from fixed whitelists, never input.
+        update_sql = (
+            f'UPDATE "{schema.table}" '
+            "SET checksum = decode(%s, 'hex') "
+            f"WHERE id = %s AND {schema.eligible_sql} "
+            "AND checksum IS DISTINCT FROM decode(%s, 'hex')"
+        )
+
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute(update_sql, (sha1_hex, asset_id, sha1_hex))
+                updated = cur.rowcount
+
+                if updated == 0:
+                    cur.execute(
+                        f'SELECT checksum = decode(%s, \'hex\'), '
+                        f'{schema.eligible_sql} '
+                        f'FROM "{schema.table}" WHERE id = %s',
+                        (sha1_hex, asset_id),
+                    )
+                    row = cur.fetchone()
+                    if row is None:
+                        logger.warning(
+                            "update_immich_checksum: asset %s does not exist "
+                            "in the database (file: %s)",
+                            asset_id, file_path,
+                        )
+                        return False
+                    already_current, eligible = row
+                    if not eligible:
+                        logger.info(
+                            "update_immich_checksum: asset %s uses a "
+                            "path-based checksum (external library); "
+                            "left unchanged (file: %s)",
+                            asset_id, file_path,
+                        )
+                        return False
+                    if already_current:
+                        logger.debug(
+                            "update_immich_checksum: asset %s checksum "
+                            "already current (%s)",
+                            asset_id, sha1_hex,
+                        )
+                    # Fall through: still clear any stale report below.
+
+                cleared = 0
+                if schema.has_integrity_report:
+                    cur.execute(
+                        'DELETE FROM integrity_report '
+                        'WHERE "assetId" = %s AND type = %s',
+                        (asset_id, _IMMICH_CHECKSUM_MISMATCH_REPORT),
+                    )
+                    cleared = cur.rowcount
+
+        if updated:
+            logger.info(
+                "Immich checksum updated: asset=%s sha1=%s file=%s%s",
+                asset_id, sha1_hex, file_path,
+                f" (cleared {cleared} integrity report(s))" if cleared else "",
+            )
+        return True
 
     def _write_jpeg_with_extension_override(
         self,
@@ -505,6 +690,7 @@ class ExifWriter:
 
             os.replace(temp_path, file_path)
             temp_path = None
+            self.last_write_modified_file = True
             logger.info(
                 "JPEG metadata write committed; original filename preserved: %s",
                 file_path,
@@ -534,8 +720,14 @@ class ExifWriter:
         tag_dict: Dict[str, Any],
         force_overwrite: bool,
     ) -> bool:
-        """Run the existing scalar-tag and multiline-description write passes."""
+        """Run the existing scalar-tag and multiline-description write passes.
+
+        Sets ``self._last_passes_modified`` to True if any pass changed
+        *file_path* (ExifTool writes are atomic per command, so a pass that
+        reports failure leaves the file untouched).
+        """
         ok = True
+        self._last_passes_modified = False
 
         if params:
             cli_params = list(params)
@@ -589,6 +781,8 @@ class ExifWriter:
                         stderr_val,
                     )
                     ok = False
+                else:
+                    self._last_passes_modified = True
 
         if tag_dict and ok:
             cli_params: List[str] = []
@@ -639,6 +833,8 @@ class ExifWriter:
                             stderr_val,
                         )
                         ok = False
+                    else:
+                        self._last_passes_modified = True
             except Exception as e:
                 stderr_val = self._extract_stderr(e)
                 if self._is_format_or_structure_rejection(stderr_val):
