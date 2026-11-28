@@ -428,11 +428,18 @@ class SyncEngine:
         metadata = self._map_asset_to_metadata(asset, asset_album_map)
 
         if self.exif_writer.encode_faces:
-            metadata["faces"] = fetch_asset_faces(
+            faces = fetch_asset_faces(
                 asset_id=asset_id,
                 api_key=self.client._pool.current(),
                 base_url=self.client.api_url,
             )
+            if faces is None:
+                # Lookup failed: keep what we recorded last time so a
+                # transient error never erases names already in the file.
+                faces = (self.state_manager.get_asset_metadata(asset_id) or {}).get(
+                    "faces"
+                )
+            metadata["faces"] = faces
 
         if not self.state_manager.has_metadata_changed(asset_id, metadata):
             return ProcessResult.SKIPPED
