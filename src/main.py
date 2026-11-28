@@ -91,18 +91,18 @@ def main():
         logger.info("Sync interval: %ds", config.sync_interval)
         logger.info("Immich accounts configured: %d", len(api_keys))
         logger.info("Base state file: %s", config.state_file)
-        logger.info(
-            "Dry run: %s   Keep backups: %s   Encode faces: %s",
-            os.environ.get('EXIF_DRY_RUN', '0'),
-            os.environ.get('EXIF_KEEP_BACKUPS', '1'),
-            os.environ.get('ENCODE_FACES', '0'),
-        )
         # One-time repair of stale Immich checksums from earlier runs. Runs
         # in the first cycle only; turn it off again once the report is clean.
         checksum_repair = os.environ.get("CHECKSUM_REPAIR", "0").strip().lower() in {
             "1", "true", "yes", "on"
         }
-        logger.info("Checksum repair on startup: %s", "yes" if checksum_repair else "no")
+        logger.info(
+            "Dry run: %s   Keep backups: %s   Encode faces: %s   Checksum repair: %s",
+            os.environ.get('EXIF_DRY_RUN', '0'),
+            os.environ.get('EXIF_KEEP_BACKUPS', '1'),
+            os.environ.get('ENCODE_FACES', '0'),
+            os.environ.get('CHECKSUM_REPAIR', '0'),
+        )
         logger.info("=" * 60)
 
         exif_writer = ExifWriter()
