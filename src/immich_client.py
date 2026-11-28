@@ -82,7 +82,11 @@ class ImmichApiClient:
         self.session = requests.Session()
         self.session.headers.update({
             'Accept': 'application/json',
-            'Content-Type': 'application/json',
+            # Content-Type is intentionally omitted here. Setting it as a
+            # session-level default causes Immich to reject GET requests with
+            # no body with a 400 Bad Request. The requests library sets
+            # Content-Type: application/json automatically on any call that
+            # passes json=, so POST/PUT calls are unaffected.
         })
 
     def close(self) -> None:
