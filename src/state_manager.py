@@ -215,7 +215,35 @@ class StateManager:
                     return True
             elif old_value != new_value:
                 return True
+
+        # Faces are compared only when the caller fetched them
+        # (ENCODE_FACES=1). None means "not fetched", so turning face
+        # encoding off never makes assets look changed.
+        new_faces = new_metadata.get("faces")
+        if new_faces is not None:
+            if self._face_keys(previous.get("faces")) != self._face_keys(new_faces):
+                return True
         return False
+
+    @staticmethod
+    def _face_keys(faces: Any) -> list:
+        """Order-independent comparison key for a face list.
+
+        Matches ExifWriter._face_params, which compares faces by name and
+        bounding box. None and [] are equivalent, so an asset with no faces
+        is not rewritten just because its faces were never recorded.
+        """
+        if not isinstance(faces, list):
+            return []
+        keys = []
+        for face in faces:
+            if not isinstance(face, dict):
+                continue
+            keys.append((
+                (face.get("name") or "").strip(),
+                face.get("x1"), face.get("y1"), face.get("x2"), face.get("y2"),
+            ))
+        return sorted(keys, key=repr)
 
     def update_stats(
         self,
