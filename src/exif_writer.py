@@ -17,6 +17,9 @@
 #   * update_immich_checksum() only rewrites content-SHA-1 checksums
 #     (never path-based external-library ones) and adapts to the
 #     `asset` / legacy `assets` table name.
+#   * Faces (ENCODE_FACES=1, default 0): only XMP:PersonInImage is written.
+#     MWG RegionInfo is never written or cleared — a half-cleared RegionInfo
+#     crashes Immich's AssetExtractMetadata job (hasTaggedFaces).
 import hashlib
 import logging
 import os
@@ -1164,44 +1167,6 @@ class ExifWriter:
             })
         return out
 
-    @staticmethod
-    def _build_mwg_region_struct(face: Dict[str, Any]) -> str:
-        """Return an ExifTool MWG region struct string for *face*.
-
-        The Metadata Working Group (MWG) region format stores face rectangles
-        as centre-point + dimensions, all expressed as fractions of the full
-        image dimensions.  ExifTool's ``XMP-mwg-rs:RegionList`` writes them
-        to the ``mwg-rs:Regions/mwg-rs:RegionList`` XMP path.
-
-        Args:
-            face: A dict with keys x1, y1, x2, y2, image_width, image_height,
-                  name (all validated and non-degenerate by _normalise_faces).
-
-        Returns:
-            A struct literal string accepted by ExifTool's ``-XMP-mwg-rs:RegionList+=``
-            argument, e.g.::
-
-                {Type=Face,Name=John Doe,Area={X=0.200000,Y=0.275000,
-                 W=0.200000,H=0.250000,Unit=normalized}}
-        """
-        iw: float = face['image_width']
-        ih: float = face['image_height']
-        cx = ((face['x1'] + face['x2']) / 2.0) / iw
-        cy = ((face['y1'] + face['y2']) / 2.0) / ih
-        w  = (face['x2'] - face['x1']) / iw
-        h  = (face['y2'] - face['y1']) / ih
-        # Clamp to [0, 1] — rounding errors in Immich's coordinates can
-        # produce values just outside the valid normalised range.
-        cx = max(0.0, min(1.0, cx))
-        cy = max(0.0, min(1.0, cy))
-        w  = max(0.0, min(1.0, w))
-        h  = max(0.0, min(1.0, h))
-        name = face['name']
-        return (
-            f'{{Type=Face,Name={name},'
-            f'Area={{X={cx:.6f},Y={cy:.6f},W={w:.6f},H={h:.6f},Unit=normalized}}}}'
-        )
-
     def _face_params(
         self,
         file_path: str,
@@ -1209,26 +1174,27 @@ class ExifWriter:
         previous: Dict[str, Any],
         is_video: bool,
     ) -> List[str]:
-        """Build ExifTool params to write face names and MWG face regions.
-
-        Two complementary tags are written:
+        """Build ExifTool params to write face names as XMP:PersonInImage.
 
         **XMP:PersonInImage** (all supported file types)
             A flat list of person names.  Broadly compatible — Apple Photos,
             Google Photos, Lightroom, digiKam, and most DAMs read this tag.
             Only faces whose ``name`` field is non-empty are listed here.
 
-        **XMP-mwg-rs:RegionList** (photos only, not videos)
-            Metadata Working Group face-region rectangles.  Each entry carries
-            the person name, bounding-box centre, and dimensions expressed as
-            fractions of the image dimensions.  Recognised by Lightroom,
-            digiKam, Apple Photos (macOS), and other MWG-aware applications.
-            Faces without a name are silently excluded from this tag.
+        MWG face regions (``XMP-mwg-rs:RegionInfo``) are deliberately NOT
+        written or cleared.  Immich's AssetExtractMetadata job
+        (``hasTaggedFaces``) reads ``RegionInfo.RegionList.length`` without a
+        null check; a file left with ``AppliedToDimensions`` but no
+        ``RegionList`` crashes that job with
+        ``TypeError: Cannot read properties of undefined (reading 'length')``.
+        Clearing ``RegionList`` on a file that already had regions produced
+        exactly that state.  Any regions already in a file (from a camera,
+        Picasa, Lightroom, etc.) are left untouched.
 
         Change detection:
             If the faces in *metadata* are equal (by name + bbox) to those in
             *previous*, no params are emitted.  An empty ``metadata['faces']``
-            list clears both tags on disk.
+            list clears PersonInImage on disk.
 
         Args:
             file_path: Absolute path to the asset file (used only for logging).
@@ -1283,25 +1249,6 @@ class ExifWriter:
             logger.debug(
                 "face_params: clearing PersonInImage for %s (no named faces)",
                 file_path,
-            )
-
-        # --- XMP-mwg-rs:RegionList (photos only) ---------------------------
-        # MWG regions are not meaningful in video containers, and ExifTool's
-        # support for them in MP4/MOV is unreliable.
-        if is_video:
-            return params
-
-        # Clear existing region list, then add one struct per named face.
-        params.append('-XMP-mwg-rs:RegionList=')  # clear all existing regions
-        named_faces = [f for f in cur if f['name']]
-        for face in named_faces:
-            struct = self._build_mwg_region_struct(face)
-            params.append(f'-XMP-mwg-rs:RegionList+={struct}')
-
-        if named_faces:
-            logger.debug(
-                "face_params: %d MWG region(s) written for %s",
-                len(named_faces), file_path,
             )
 
         return params
