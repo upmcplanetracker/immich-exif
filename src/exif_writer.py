@@ -31,6 +31,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from exiftool import ExifToolHelper
 
+from .face_fetcher import face_names
+
 
 logger = logging.getLogger(__name__)
 
@@ -976,6 +978,16 @@ class ExifWriter:
             return []
 
         tag = 'XMP:Subject' if is_video else 'IPTC:Keywords'
+        return self._list_tag_params(file_path, tag, current, prev)
+
+    def _list_tag_params(self, file_path: str, tag: str,
+                         current: List[str], prev: List[str]) -> List[str]:
+        """Add/remove params for a list tag, preserving values we never wrote.
+
+        Only values that are BOTH on disk AND in *prev* (what immich-exif
+        wrote last time) are removed; values added by other tools stay.
+        Values already on disk are not added again.
+        """
         existing = self._read_keywords(file_path, tag)
 
         prev_set = set(prev)
@@ -1135,38 +1147,6 @@ class ExifWriter:
 
     # ----- face / person metadata ----------------------------------------
 
-    @staticmethod
-    def _normalise_faces(raw: Any) -> List[Dict[str, Any]]:
-        """Coerce *raw* (from metadata or previous_metadata) to a clean list.
-
-        Each item in the returned list is guaranteed to have the keys:
-            name, x1, y1, x2, y2, image_width, image_height
-        Items that cannot supply all keys or have degenerate bboxes are dropped.
-        """
-        if not raw or not isinstance(raw, list):
-            return []
-        out: List[Dict[str, Any]] = []
-        for f in raw:
-            if not isinstance(f, dict):
-                continue
-            try:
-                x1 = int(f['x1'])
-                y1 = int(f['y1'])
-                x2 = int(f['x2'])
-                y2 = int(f['y2'])
-                iw = int(f['image_width'])
-                ih = int(f['image_height'])
-            except (KeyError, TypeError, ValueError):
-                continue
-            if x1 >= x2 or y1 >= y2 or iw <= 0 or ih <= 0:
-                continue
-            out.append({
-                'name':         (f.get('name') or '').strip(),
-                'x1': x1, 'y1': y1, 'x2': x2, 'y2': y2,
-                'image_width': iw, 'image_height': ih,
-            })
-        return out
-
     def _face_params(
         self,
         file_path: str,
@@ -1179,7 +1159,9 @@ class ExifWriter:
         **XMP:PersonInImage** (all supported file types)
             A flat list of person names.  Broadly compatible — Apple Photos,
             Google Photos, Lightroom, digiKam, and most DAMs read this tag.
-            Only faces whose ``name`` field is non-empty are listed here.
+            Only named faces are written.  Like album keywords, only names
+            immich-exif wrote before can be removed; names added by other
+            tools are kept.
 
         MWG face regions (``XMP-mwg-rs:RegionInfo``) are deliberately NOT
         written or cleared.  Immich's AssetExtractMetadata job
@@ -1192,15 +1174,16 @@ class ExifWriter:
         Picasa, Lightroom, etc.) are left untouched.
 
         Change detection:
-            If the faces in *metadata* are equal (by name + bbox) to those in
-            *previous*, no params are emitted.  An empty ``metadata['faces']``
-            list clears PersonInImage on disk.
+            Compares the named people only (see ``face_fetcher.face_names``).
+            ``metadata['faces'] is None`` means faces were not fetched, and
+            nothing is written.
 
         Args:
-            file_path: Absolute path to the asset file (used only for logging).
-            metadata:  Current metadata dict; must contain key ``'faces'``.
+            file_path: Absolute path to the asset file.
+            metadata:  Current metadata dict.
             previous:  Previous metadata dict (may lack ``'faces'``).
-            is_video:  True when the target file is a video container.
+            is_video:  True when the target file is a video container
+                       (PersonInImage is XMP, so the same tag is used).
 
         Returns:
             A (possibly empty) list of ExifTool CLI argument strings.
@@ -1209,46 +1192,21 @@ class ExifWriter:
         if not self._encode_faces:
             return []
 
-        cur_raw  = metadata.get('faces')
-        prev_raw = previous.get('faces')
-
-        # Fast path: key absent means caller has no face data for this asset.
-        if cur_raw is None and prev_raw is None:
+        cur_raw = metadata.get('faces')
+        # None: faces were not fetched for this asset; leave the file alone.
+        if cur_raw is None:
             return []
 
-        cur  = self._normalise_faces(cur_raw)
-        prev = self._normalise_faces(prev_raw)
-
-        # Compare by (name, x1, y1, x2, y2) — ignore image dimensions in the
-        # equality check because those don't affect the written tags.
-        def _face_key(f: Dict[str, Any]) -> tuple:
-            return (f['name'], f['x1'], f['y1'], f['x2'], f['y2'])
-
-        cur_keys  = sorted(_face_key(f) for f in cur)
-        prev_keys = sorted(_face_key(f) for f in prev)
-        if cur_keys == prev_keys:
+        current = face_names(cur_raw)
+        prev = face_names(previous.get('faces'))
+        if current == prev:
             return []
 
-        params: List[str] = []
-
-        # --- XMP:PersonInImage (photos and videos) -------------------------
-        # Clear the existing tag first, then add each named person.
-        named = [f['name'] for f in cur if f['name']]
-        params.append('-XMP:PersonInImage=')   # clear all existing entries
-        for name in named:
-            clean = self._sanitize_arg_value(name)
-            if clean:
-                params.append(f'-XMP:PersonInImage+={clean}')
-
-        if named:
+        params = self._list_tag_params(
+            file_path, 'XMP:PersonInImage', current, prev
+        )
+        if params:
             logger.debug(
-                "face_params: %d person(s) for %s: %s",
-                len(named), file_path, named,
+                "face_params: %s -> %s for %s", prev, current, file_path,
             )
-        else:
-            logger.debug(
-                "face_params: clearing PersonInImage for %s (no named faces)",
-                file_path,
-            )
-
         return params
