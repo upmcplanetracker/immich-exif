@@ -1,40 +1,70 @@
-# example compose file
+# Example compose file for immich-exif.
+#
+# Secrets are read from a `.env` file next to this file (copy .env.example to
+# .env and fill it in). Compose substitutes them below; `:?` makes startup fail
+# with a clear message if one is missing instead of running with a blank key.
+#
+# Before the first start, create the host folders so they are owned by you
+# (not by root):  mkdir -p ~/immich-exif/logs ~/immich-exif/state
 
 services:
   immich-exif:
     container_name: immich-exif
     hostname: immich-exif
     image: ghcr.io/upmcplanetracker/immich-exif:latest
-    restart: on-failure
+    # Long-running sync loop: come back after crashes and reboots, but stay
+    # down if you stop it yourself. (Podman: reboots also need
+    # `systemctl --user enable podman-restart.service`.)
+    restart: unless-stopped
 
+    # Must be the owner of your photo files on the host.
     user: "1000:1000"
+    # Rootless Podman only: without this, container UID 1000 maps to a
+    # sub-UID on the host and cannot write your photos ("Permission denied").
+    # Uncomment if you run rootless Podman. Do NOT use with Docker.
+    # userns_mode: keep-id
 
     environment:
       TZ: America/New_York
       SYNC_INTERVAL: "21600"  # time in seconds
       IMMICH_URL: http://immich-server:2283
-      IMMICH_API_KEYS: "secret_api_here_consider_using_docker_secrets"
+      IMMICH_API_KEYS: ${IMMICH_API_KEYS:?set IMMICH_API_KEYS in .env}
       EXIF_DRY_RUN: "1"
       EXIF_KEEP_BACKUPS: "1"
       LOG_FILE: /app/logs/exif-writer.log
       LOG_LEVEL: "INFO"
       STATE_FILE: /app/state/sync_state.json
       LOG_TO_FILE: "1"
-      ENCODE_FACES: "0"
-      DB_USERNAME: "postgres"
-      DB_PASSWORD: "postgres_password_consider_using_docker_secrets"
+      ENCODE_FACES: "0"  # "1" also needs the face.read permission on the API key
+      DB_USERNAME: ${DB_USERNAME:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
       DB_HOSTNAME: "immich-postgres" # change as needed
       DB_DATABASE_NAME: "immich" # change as needed
       DB_PORT: "5432"
-      
+
     volumes:
-      - ${HOME}/immich-exif/logs:/app/logs   # must mount if you have LOG_TO_FILE: "1"
+      - ${HOME}/immich-exif/logs:/app/logs:rw   # must mount if you have LOG_TO_FILE: "1"
+      - ${HOME}/immich-exif/state:/app/state:rw
+      # Container paths must match the paths Immich itself uses for these files.
       - ${HOME}/Pictures:/usr/src/app/upload:rw
       - /mnt/other-external-libs:/usr/src/app/external/other-external-libs:rw
-      - ${HOME}/immich-exif/state:/app/state:rw
 
+    # Must share a network with immich-server and immich-postgres so the
+    # hostnames above resolve. Not needed if you paste this service into
+    # Immich's own compose file (then delete both `networks:` blocks).
+    networks:
+      - immich
+
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
-
     cap_drop:
       - ALL
+
+networks:
+  immich:
+    external: true
+    # Name of Immich's network; find it with `podman network ls`.
+    # Immich's stock compose project is called "immich", giving "immich_default".
+    name: immich_default
