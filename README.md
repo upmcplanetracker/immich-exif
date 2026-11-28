@@ -241,7 +241,7 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `STATE_FILE` | No | `/app/state/sync_state.json` | Base path for sync state. Additional accounts write to `<name>.account-2.json`, `.account-3.json`, etc. |
 | `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files, state, and database are all left untouched. |
 | `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, ExifTool saves a `<file>_original` sibling before each edit. Set `0` only after you trust the tool. |
-| `ENCODE_FACES` | No | `0` | If `1`, fetches face data from Immich and writes it (including boundary information) to the file. The API key needs the `face.read` permission. See [Face Data](#face-data). |
+| `ENCODE_FACES` | No | `0` | If `1`, fetches face data from Immich and writes it (excluding boundary information) to the file. The API key needs the `face.read` permission. See [Face Data](#face-data). |
 
 † At least one of `IMMICH_API_KEYS` or `IMMICH_API_KEY` is required. If both are set, `IMMICH_API_KEYS` takes precedence.
 
@@ -307,7 +307,7 @@ Face writing is **off by default**. To enable it:
 1. Give the API key the `face.read` permission (**User Settings → API Keys**).
 2. Set `ENCODE_FACES=1`.
 
-Faces are fetched per asset from Immich's `/api/faces` endpoint and written into the file together with their boundary information. `IMMICH_URL` can be the plain server URL or the `/api` URL — the client adds `/api` if it is missing.
+Faces are fetched per asset from Immich's `/api/faces` endpoint and written into the file together excluding boundary information. `IMMICH_URL` can be the plain server URL or the `/api` URL — the client adds `/api` if it is missing.
 
 | Symptom in the log | Cause |
 |---|---|
