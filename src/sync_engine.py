@@ -58,6 +58,9 @@ class SyncEngine:
         self._checksum_disabled = False
         self._checksums_updated = 0
         self._checksums_failed = 0
+        # One-line result of the last repair_checksums() call for the run
+        # summary, or None if no repair has run.
+        self._repair_result: Optional[str] = None
 
     # ----- Immich checksum maintenance -----
 
@@ -151,12 +154,14 @@ class SyncEngine:
         conn = self._checksum_conn()
         if conn is None:
             logger.error("Checksum repair skipped: no database connection")
+            self._repair_result = "skipped (no database connection)"
             return 0, 0
 
         state_ids = self.state_manager.get_asset_ids()
         schema = self.exif_writer._resolve_checksum_schema(conn)
         if schema is None:
             logger.error("Checksum repair skipped: Immich asset table not found")
+            self._repair_result = "skipped (Immich asset table not found)"
             return 0, 0
 
         if schema.has_integrity_report:
@@ -208,8 +213,9 @@ class SyncEngine:
                 logger.info("Checksum repair progress: %d/%d", index, len(candidates))
 
         logger.info(
-            "Checksum repair complete: %d matching, %d not fixed", fixed, failed
+            "Checksum repair complete: %d now match, %d not fixed", fixed, failed
         )
+        self._repair_result = f"{fixed} now match, {failed} not fixed"
         return fixed, failed
 
     def run_sync(
@@ -320,8 +326,9 @@ class SyncEngine:
             "Skipped (read-only video): %d\n"
             "Skipped (mislabeled/unwriteable): %d\n"
             "Skipped (not found / deleted): %d\n"
-            "Immich checksums updated: %d\n"
-            "Immich checksums not updated: %d\n"
+            "Checksum repair (startup): %s\n"
+            "Checksums updated after writes: %d\n"
+            "Checksums not updated after writes: %d\n"
             "Errors: %d\n"
             "Interrupted: %s\n"
             "Duration: %.1f seconds",
@@ -333,6 +340,7 @@ class SyncEngine:
             skipped_read_only,
             skipped_mislabeled,
             skipped_not_found,
+            self._repair_result or "not run",
             self._checksums_updated,
             self._checksums_failed,
             errors,
