@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
 from .exif_writer import ExifWriter
+from .face_fetcher import fetch_asset_faces
 from .immich_client import ImmichApiClient
 from .state_manager import StateManager
 
@@ -221,6 +222,14 @@ class SyncEngine:
             return ProcessResult.ERROR
 
         metadata = self._map_asset_to_metadata(asset, asset_album_map)
+
+        if self.exif_writer.encode_faces:
+            metadata["faces"] = fetch_asset_faces(
+                asset_id=asset_id,
+                api_key=self.client.api_key,
+                base_url=self.client.base_url,
+            )
+
         if not self.state_manager.has_metadata_changed(asset_id, metadata):
             return ProcessResult.SKIPPED
 
@@ -278,6 +287,11 @@ class SyncEngine:
             "longitude": exif.get("longitude"),
             "date_time": exif.get("dateTimeOriginal") or "",
             "original_path": asset.get("originalPath") or "",
+            # Populated by _process_asset when encode_faces is enabled;
+            # None here so the key is always present in the persisted state
+            # dict, which keeps has_metadata_changed stable across
+            # ENCODE_FACES=0/1 transitions.
+            "faces": None,
         }
 
     @staticmethod
