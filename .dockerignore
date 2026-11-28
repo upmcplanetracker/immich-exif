@@ -1,12 +1,41 @@
+# Only requirements.txt and src/ are copied into the image. Everything below
+# is kept out of the build context so it can't leak in or bust the cache.
+
+# Secrets / local config
 .env
 .env.*
 !.env.example
-__pycache__/
-*.pyc
-*.pyo
-.pytest_cache/
-.git/
-.github/
+config/
+
+# Runtime data (bind-mounted at run time, never baked in)
 state/
 logs/
-config/
+*.log
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+
+# Tests and docs are not needed in the image
+tests/
+*.md
+
+# VCS, CI, editors, OS
+.git/
+.github/
+.vscode/
+.idea/
+.DS_Store
+
+# Build/deploy files themselves
+Dockerfile*
+.dockerignore
+compose*.yml
+docker-compose*.yml
