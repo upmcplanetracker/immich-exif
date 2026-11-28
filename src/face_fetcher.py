@@ -33,6 +33,22 @@ import requests
 logger = logging.getLogger(__name__)
 
 
+def _api_base_url(base_url: str) -> str:
+    """Return *base_url* normalised to end with exactly one ``/api`` segment.
+
+    The rest of immich-exif (``ImmichApiClient``, ``Config.immich_url``) works
+    with the bare server URL (e.g. ``http://immich-server:2283``) and prefixes
+    every endpoint with ``/api``.  Without that prefix, Immich routes the
+    request to its web UI, which only serves HTML and answers a JSON request
+    with ``406 Not Acceptable``.  Accept both forms so callers can pass
+    either the server URL or the API base URL.
+    """
+    base = (base_url or '').rstrip('/')
+    if not base.endswith('/api'):
+        base += '/api'
+    return base
+
+
 def fetch_asset_faces(
     asset_id: str,
     api_key: str,
@@ -51,8 +67,10 @@ def fetch_asset_faces(
         api_key:
             Immich API key with at least the ``face.read`` permission.
         base_url:
-            Base URL of the Immich API, e.g. ``http://immich-server:2283/api``.
-            A trailing slash is tolerated.
+            Immich server URL (``http://immich-server:2283``, as in
+            ``Config.immich_url``) or API base URL
+            (``http://immich-server:2283/api``).  ``/api`` is appended when
+            missing; a trailing slash is tolerated.
         timeout:
             HTTP request timeout in seconds (default 30).
 
@@ -67,7 +85,7 @@ def fetch_asset_faces(
         logger.warning("fetch_asset_faces: empty asset_id — skipped")
         return []
 
-    url = f"{base_url.rstrip('/')}/faces"
+    url = f"{_api_base_url(base_url)}/faces"
     headers = {
         'x-api-key': api_key,
         'Accept': 'application/json',
