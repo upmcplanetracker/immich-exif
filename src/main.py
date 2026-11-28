@@ -92,10 +92,17 @@ def main():
         logger.info("Immich accounts configured: %d", len(api_keys))
         logger.info("Base state file: %s", config.state_file)
         logger.info(
-            "Dry run: %s   Keep backups: %s",
+            "Dry run: %s   Keep backups: %s   Encode faces: %s",
             os.environ.get('EXIF_DRY_RUN', '0'),
             os.environ.get('EXIF_KEEP_BACKUPS', '1'),
+            os.environ.get('ENCODE_FACES', '0'),
         )
+        # One-time repair of stale Immich checksums from earlier runs. Runs
+        # in the first cycle only; turn it off again once the report is clean.
+        checksum_repair = os.environ.get("CHECKSUM_REPAIR", "0").strip().lower() in {
+            "1", "true", "yes", "on"
+        }
+        logger.info("Checksum repair on startup: %s", "yes" if checksum_repair else "no")
         logger.info("=" * 60)
 
         exif_writer = ExifWriter()
@@ -123,6 +130,7 @@ def main():
                     config.state_file, account_number
                 )
                 client = None
+                engine = None
 
                 try:
                     # Pass exactly one key to this account's client.
@@ -162,6 +170,13 @@ def main():
                         state_manager,
                         path_mappings=config.path_mappings,
                     )
+
+                    if checksum_repair and run_number == 1:
+                        logger.info(
+                            "Account %d/%d [%s]: repairing stale Immich checksums",
+                            account_number, len(api_keys), account_name,
+                        )
+                        engine.repair_checksums(stop_event=stop_event)
 
                     account_start = time.time()
                     processed, errors = engine.run_sync(stop_event=stop_event)
@@ -206,6 +221,8 @@ def main():
                     logger.error(traceback.format_exc())
                     # A failed account must not prevent the next account syncing.
                 finally:
+                    if engine is not None:
+                        engine.close()
                     if client is not None:
                         try:
                             client.close()
