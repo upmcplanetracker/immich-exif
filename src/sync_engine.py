@@ -6,6 +6,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
 
+import requests
+
 from .exif_writer import ExifWriter
 from .face_fetcher import fetch_asset_faces
 from .immich_client import ImmichApiClient
@@ -20,6 +22,7 @@ class ProcessResult(Enum):
     SKIPPED = "skipped"
     READ_ONLY_VIDEO = "read_only_video"
     SKIPPED_MISLABELED = "skipped_mislabeled"
+    ASSET_NOT_FOUND = "asset_not_found"
     ERROR = "error"
 
 
@@ -97,6 +100,7 @@ class SyncEngine:
         skipped_unchanged = 0
         skipped_read_only = 0
         skipped_mislabeled = 0
+        skipped_not_found = 0
         errors = 0
         checked = 0
         interrupted = False
@@ -126,6 +130,8 @@ class SyncEngine:
                 skipped_read_only += 1
             elif result is ProcessResult.SKIPPED_MISLABELED:
                 skipped_mislabeled += 1
+            elif result is ProcessResult.ASSET_NOT_FOUND:
+                skipped_not_found += 1
             elif result is ProcessResult.ERROR:
                 errors += 1
 
@@ -148,6 +154,7 @@ class SyncEngine:
             "Skipped (unchanged): %d\n"
             "Skipped (read-only video): %d\n"
             "Skipped (mislabeled/unwriteable): %d\n"
+            "Skipped (not found / deleted): %d\n"
             "Errors: %d\n"
             "Interrupted: %s\n"
             "Duration: %.1f seconds",
@@ -158,6 +165,7 @@ class SyncEngine:
             skipped_unchanged,
             skipped_read_only,
             skipped_mislabeled,
+            skipped_not_found,
             errors,
             "Yes" if interrupted else "No",
             duration,
@@ -217,6 +225,25 @@ class SyncEngine:
     ) -> ProcessResult:
         try:
             asset = self.client.get_asset_by_id(asset_id)
+        except requests.exceptions.HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (400, 404):
+                # Asset was deleted from Immich or is otherwise permanently
+                # inaccessible. Record the skip so it doesn't reappear next
+                # run, but do not count it as an error.
+                logger.warning(
+                    "Asset %s not found (HTTP %d) — skipping permanently",
+                    asset_id,
+                    exc.response.status_code,
+                )
+                # Write a tombstone so _collect_candidates' album-membership
+                # check doesn't re-queue this asset on the next run.
+                if not self.exif_writer.dry_run:
+                    self.state_manager.set_asset_metadata(
+                        asset_id, {"_not_found": True}
+                    )
+                return ProcessResult.ASSET_NOT_FOUND
+            logger.exception("Fetching asset %s failed", asset_id)
+            return ProcessResult.ERROR
         except Exception:
             logger.exception("Fetching asset %s failed", asset_id)
             return ProcessResult.ERROR
@@ -226,8 +253,8 @@ class SyncEngine:
         if self.exif_writer.encode_faces:
             metadata["faces"] = fetch_asset_faces(
                 asset_id=asset_id,
-                api_key=self.client.api_key,
-                base_url=self.client.base_url,
+                api_key=self.client._pool.current(),
+                base_url=self.client.api_url,
             )
 
         if not self.state_manager.has_metadata_changed(asset_id, metadata):
