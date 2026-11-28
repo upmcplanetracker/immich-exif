@@ -35,7 +35,19 @@ services:
       LOG_LEVEL: "INFO"
       STATE_FILE: /app/state/sync_state.json
       LOG_TO_FILE: "1"
-      ENCODE_FACES: "0"  # "1" also needs the face.read permission on the API key
+      # Write recognised people's names to XMP:PersonInImage.
+      # "1" also needs the face.read permission on every API key. Names added
+      # by other tools are kept; face regions (boxes) are never written.
+      ENCODE_FACES: "0"
+      # One-time fix for Immich checksum mismatches left by earlier versions.
+      # Runs once per account at container start. Set back to "0" when the
+      # run summary shows "Checksum repair (startup): N now match, 0 not fixed".
+      CHECKSUM_REPAIR: "0"
+
+      # Immich's database. Required: every EXIF write changes the file, and
+      # immich-exif updates Immich's stored checksum to match. Without these,
+      # Immich reports checksum mismatches. Use the same values as
+      # immich-server.
       DB_USERNAME: ${DB_USERNAME:-postgres}
       DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
       DB_HOSTNAME: "immich-postgres" # change as needed
