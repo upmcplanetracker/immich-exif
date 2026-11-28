@@ -1,6 +1,6 @@
 # face_fetcher.py
 #
-# Fetch face recognition data for an Immich asset via GET /faces.
+# Fetch face recognition data for an Immich asset via GET /api/faces.
 #
 # This module is intentionally dependency-light: it only uses the standard
 # library plus the ``requests`` package already required by immich-exif.
@@ -19,11 +19,12 @@
 #   }
 #
 # Faces whose `person` object is absent or whose name is empty are retained in
-# the list (ExifWriter will write XMP:PersonInImage only for named ones, and
-# MWG regions only when both name and bbox are valid).  Callers that want only
-# named faces can filter with:
+# the list; ExifWriter writes XMP:PersonInImage only for named ones and never
+# writes MWG face regions.
 #
-#   [f for f in faces if f['name']]
+# fetch_asset_faces() returns None (not []) when the lookup fails, so callers
+# can tell "this asset has no faces" apart from "we could not find out".
+# Treating a failed lookup as [] would erase the asset's face names.
 
 import logging
 from typing import Any, Dict, List, Optional
@@ -31,6 +32,28 @@ from typing import Any, Dict, List, Optional
 import requests
 
 logger = logging.getLogger(__name__)
+
+
+def face_names(faces: Any) -> List[str]:
+    """Return the sorted, de-duplicated person names in *faces*.
+
+    This is exactly what ExifWriter writes to XMP:PersonInImage, and what
+    StateManager compares to decide whether an asset's faces changed.
+    Unnamed faces and bounding boxes are ignored, so Immich adjusting a box
+    or detecting an unnamed face never triggers a rewrite.  ``None`` or any
+    non-list value gives ``[]``.
+    """
+    if not isinstance(faces, list):
+        return []
+    names = set()
+    for face in faces:
+        if not isinstance(face, dict):
+            continue
+        # Collapse newlines the same way ExifWriter sanitises tag values.
+        name = ' '.join(str(face.get('name') or '').splitlines()).strip()
+        if name:
+            names.add(name)
+    return sorted(names)
 
 
 def _api_base_url(base_url: str) -> str:
@@ -54,7 +77,7 @@ def fetch_asset_faces(
     api_key: str,
     base_url: str,
     timeout: int = 30,
-) -> List[Dict[str, Any]]:
+) -> Optional[List[Dict[str, Any]]]:
     """Return face data for *asset_id* from the Immich API.
 
     Calls ``GET {base_url}/faces?id={asset_id}`` with the supplied API key
@@ -75,15 +98,17 @@ def fetch_asset_faces(
             HTTP request timeout in seconds (default 30).
 
     Returns:
-        A (possibly empty) list of normalised face dicts.  An empty list is
-        returned on any error so that callers can treat it as "no faces".
+        A list of normalised face dicts (empty when the asset has no faces),
+        or ``None`` when the lookup failed (HTTP error, missing ``face.read``
+        permission, bad response).  ``None`` means "unknown": callers must
+        keep the faces they already had rather than clear them.
 
     Raises:
         Nothing — all exceptions are caught and logged at WARNING level.
     """
     if not asset_id:
         logger.warning("fetch_asset_faces: empty asset_id — skipped")
-        return []
+        return None
 
     url = f"{_api_base_url(base_url)}/faces"
     headers = {
@@ -104,19 +129,19 @@ def fetch_asset_faces(
         logger.warning(
             "fetch_asset_faces: HTTP error for asset %s: %s", asset_id, exc
         )
-        return []
+        return None
     except ValueError as exc:
         logger.warning(
             "fetch_asset_faces: JSON decode error for asset %s: %s", asset_id, exc
         )
-        return []
+        return None
 
     if not isinstance(raw_faces, list):
         logger.warning(
             "fetch_asset_faces: unexpected response type %s for asset %s",
             type(raw_faces).__name__, asset_id,
         )
-        return []
+        return None
 
     faces: List[Dict[str, Any]] = []
     for idx, raw in enumerate(raw_faces):
@@ -142,7 +167,7 @@ def fetch_asset_faces(
             )
             continue
 
-        # Sanity-check the bbox — degenerate boxes produce invalid MWG regions.
+        # Sanity-check the bbox — skip degenerate boxes.
         if x1 >= x2 or y1 >= y2 or image_width <= 0 or image_height <= 0:
             logger.debug(
                 "fetch_asset_faces: degenerate bbox (%d,%d,%d,%d) img(%dx%d) "
