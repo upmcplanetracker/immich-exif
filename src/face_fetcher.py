@@ -1,0 +1,160 @@
+# face_fetcher.py
+#
+# Fetch face recognition data for an Immich asset via GET /faces.
+#
+# This module is intentionally dependency-light: it only uses the standard
+# library plus the ``requests`` package already required by immich-exif.
+#
+# Returned face dicts are shaped to match what ExifWriter._face_params()
+# consumes (see exif_writer.py):
+#
+#   {
+#       'name':         str,          # person name (may be '' for unnamed faces)
+#       'x1':           int,          # bounding box pixel coords from Immich
+#       'y1':           int,
+#       'x2':           int,
+#       'y2':           int,
+#       'image_width':  int,          # full image dimensions reported by Immich
+#       'image_height': int,
+#   }
+#
+# Faces whose `person` object is absent or whose name is empty are retained in
+# the list (ExifWriter will write XMP:PersonInImage only for named ones, and
+# MWG regions only when both name and bbox are valid).  Callers that want only
+# named faces can filter with:
+#
+#   [f for f in faces if f['name']]
+
+import logging
+from typing import Any, Dict, List, Optional
+
+import requests
+
+logger = logging.getLogger(__name__)
+
+
+def fetch_asset_faces(
+    asset_id: str,
+    api_key: str,
+    base_url: str,
+    timeout: int = 30,
+) -> List[Dict[str, Any]]:
+    """Return face data for *asset_id* from the Immich API.
+
+    Calls ``GET {base_url}/faces?id={asset_id}`` with the supplied API key
+    and normalises the response into a list of face dicts ready for
+    :meth:`ExifWriter._face_params`.
+
+    Args:
+        asset_id:
+            Immich asset UUID (the ``id`` field returned by ``/assets``).
+        api_key:
+            Immich API key with at least the ``face.read`` permission.
+        base_url:
+            Base URL of the Immich API, e.g. ``http://immich-server:2283/api``.
+            A trailing slash is tolerated.
+        timeout:
+            HTTP request timeout in seconds (default 30).
+
+    Returns:
+        A (possibly empty) list of normalised face dicts.  An empty list is
+        returned on any error so that callers can treat it as "no faces".
+
+    Raises:
+        Nothing — all exceptions are caught and logged at WARNING level.
+    """
+    if not asset_id:
+        logger.warning("fetch_asset_faces: empty asset_id — skipped")
+        return []
+
+    url = f"{base_url.rstrip('/')}/faces"
+    headers = {
+        'x-api-key': api_key,
+        'Accept': 'application/json',
+    }
+
+    try:
+        response = requests.get(
+            url,
+            params={'id': asset_id},
+            headers=headers,
+            timeout=timeout,
+        )
+        response.raise_for_status()
+        raw_faces: List[Dict[str, Any]] = response.json()
+    except requests.RequestException as exc:
+        logger.warning(
+            "fetch_asset_faces: HTTP error for asset %s: %s", asset_id, exc
+        )
+        return []
+    except ValueError as exc:
+        logger.warning(
+            "fetch_asset_faces: JSON decode error for asset %s: %s", asset_id, exc
+        )
+        return []
+
+    if not isinstance(raw_faces, list):
+        logger.warning(
+            "fetch_asset_faces: unexpected response type %s for asset %s",
+            type(raw_faces).__name__, asset_id,
+        )
+        return []
+
+    faces: List[Dict[str, Any]] = []
+    for idx, raw in enumerate(raw_faces):
+        if not isinstance(raw, dict):
+            logger.debug(
+                "fetch_asset_faces: skipping non-dict entry %d for asset %s",
+                idx, asset_id,
+            )
+            continue
+
+        # Extract bounding box — all four corners must be present and numeric.
+        try:
+            x1 = int(raw['boundingBoxX1'])
+            y1 = int(raw['boundingBoxY1'])
+            x2 = int(raw['boundingBoxX2'])
+            y2 = int(raw['boundingBoxY2'])
+            image_width  = int(raw['imageWidth'])
+            image_height = int(raw['imageHeight'])
+        except (KeyError, TypeError, ValueError) as exc:
+            logger.debug(
+                "fetch_asset_faces: incomplete bbox for face %d of asset %s: %s",
+                idx, asset_id, exc,
+            )
+            continue
+
+        # Sanity-check the bbox — degenerate boxes produce invalid MWG regions.
+        if x1 >= x2 or y1 >= y2 or image_width <= 0 or image_height <= 0:
+            logger.debug(
+                "fetch_asset_faces: degenerate bbox (%d,%d,%d,%d) img(%dx%d) "
+                "for face %d of asset %s — skipped",
+                x1, y1, x2, y2, image_width, image_height, idx, asset_id,
+            )
+            continue
+
+        # Clamp bbox to image dimensions to guard against Immich rounding errors.
+        x1 = max(0, min(x1, image_width))
+        x2 = max(0, min(x2, image_width))
+        y1 = max(0, min(y1, image_height))
+        y2 = max(0, min(y2, image_height))
+
+        # Person name (may be absent or empty for unrecognised faces).
+        person: Optional[Dict[str, Any]] = raw.get('person') or {}
+        name: str = (person.get('name') or '').strip()
+
+        faces.append({
+            'name':         name,
+            'x1':           x1,
+            'y1':           y1,
+            'x2':           x2,
+            'y2':           y2,
+            'image_width':  image_width,
+            'image_height': image_height,
+        })
+
+    logger.debug(
+        "fetch_asset_faces: asset %s — %d faces returned, %d valid",
+        asset_id, len(raw_faces), len(faces),
+    )
+    return faces
