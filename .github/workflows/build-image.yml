@@ -1,9 +1,14 @@
 name: Build and Publish Immich EXIF
 
-# Manual only: Actions tab -> "Build and Publish Immich EXIF" -> Run workflow.
-# Pick a branch to publish :latest (default branch only), or pick a v* tag to
-# publish :X.Y.Z and :X.Y. Each run also pulls the newest ExifTool release.
+# Runs automatically when a vX.Y.Z tag is pushed (e.g. by publishing a GitHub
+# release), publishing :X.Y.Z, :X.Y and :latest.
+# Can also be run manually: Actions tab -> "Build and Publish Immich EXIF" ->
+# Run workflow. Pick the default branch to publish :latest, or a v* tag to
+# publish :X.Y.Z, :X.Y and :latest. Each run also pulls the newest ExifTool release.
 on:
+  push:
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
 
 permissions:
@@ -39,7 +44,7 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=latest,enable=${{ github.ref_type == 'tag' || github.ref_name == github.event.repository.default_branch }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
