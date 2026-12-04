@@ -23,6 +23,10 @@ _STATE_VERSION = 3
 _DEFAULT_STATE: Dict[str, Any] = {
     "version": _STATE_VERSION,
     "last_sync_time": None,
+    # Immich user ID this state file belongs to. None for state written by
+    # versions before owner scoping; the sync engine fills it in after a
+    # one-time cleanup of entries owned by other users.
+    "owner_id": None,
     "asset_metadata": {},
     "stats": {
         "total_synced": 0,
@@ -100,6 +104,9 @@ class StateManager:
             last_sync_time if isinstance(last_sync_time, str) else None
         )
 
+        owner_id = loaded.get("owner_id")
+        self._state["owner_id"] = owner_id if isinstance(owner_id, str) else None
+
         asset_metadata = loaded.get("asset_metadata")
         if isinstance(asset_metadata, dict):
             self._state["asset_metadata"] = asset_metadata
@@ -164,6 +171,18 @@ class StateManager:
 
     def set_last_sync_time(self, timestamp: str) -> None:
         self._state["last_sync_time"] = timestamp
+
+    def get_owner_id(self) -> Optional[str]:
+        """Return the Immich user ID this state belongs to, if recorded."""
+        return self._state.get("owner_id")
+
+    def set_owner_id(self, owner_id: str) -> None:
+        self._state["owner_id"] = owner_id
+
+    def reset_assets(self) -> None:
+        """Forget all cached assets and the sync watermark (forces a full re-sync)."""
+        self._state["asset_metadata"] = {}
+        self._state["last_sync_time"] = None
 
     def get_asset_metadata(self, asset_id: str) -> Optional[Dict[str, Any]]:
         return self._state["asset_metadata"].get(asset_id)

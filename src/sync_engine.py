@@ -141,6 +141,9 @@ class ProcessResult(Enum):
     READ_ONLY_VIDEO = "read_only_video"
     SKIPPED_MISLABELED = "skipped_mislabeled"
     ASSET_NOT_FOUND = "asset_not_found"
+    # Asset belongs to another Immich user (partner sharing or a shared
+    # album). Each API key only writes the files its own user owns.
+    SKIPPED_OTHER_OWNER = "skipped_other_owner"
     ERROR = "error"
 
 
@@ -151,8 +154,22 @@ class SyncEngine:
         exif_writer: ExifWriter,
         state_manager: StateManager,
         path_mappings: Optional[List[Tuple[str, str]]] = None,
+        owner_id: Optional[str] = None,
     ):
+        """
+        Args:
+            owner_id: Immich user ID of the account behind ``client``'s API
+                key. If omitted, it is looked up via ``/api/users/me`` on the
+                first sync or checksum repair. Only assets owned by this user
+                are processed.
+        """
         self.client = client
+        self.owner_id: Optional[str] = owner_id
+        # Set once the owner is known and this account's state file has been
+        # checked for entries belonging to other users.
+        self._owner_scope_ready = False
+        # Assets skipped in the current run because another user owns them.
+        self._other_owner_skipped = 0
         self.exif_writer = exif_writer
         self.state_manager = state_manager
         # Keep the persistence layer aligned with the writer even when tests
@@ -182,6 +199,92 @@ class SyncEngine:
         # One-line result of the last repair_checksums() call for the run
         # summary, or None if no repair has run.
         self._repair_result: Optional[str] = None
+
+    # ----- Account ownership -----
+
+    def _ensure_owner_scope(self) -> bool:
+        """Resolve this account's user ID and clean its state file once.
+
+        Immich's metadata search also returns partner assets (partner sharing
+        with "Show in timeline"), and shared albums expose other users'
+        assets, so every API key can see more than its own library. Each
+        account must only write files its own user owns.
+
+        State written before owner scoping may hold other users' assets;
+        those entries are dropped here so they are neither re-queued nor
+        re-hashed by checksum repair. If the state file records a different
+        owner (for example, keys were reordered), its asset cache and sync
+        watermark are cleared to force a clean full sync.
+
+        Returns:
+            True if the owner is known and the state is clean. False if the
+            owner could not be determined or the cleanup failed; the caller
+            must then skip this account rather than risk writing other users'
+            files.
+        """
+        if self._owner_scope_ready:
+            return True
+
+        if self.owner_id is None:
+            try:
+                self.owner_id = (self.client.get_current_user() or {}).get("id")
+            except Exception:
+                logger.exception("Could not look up the Immich user for this API key")
+                return False
+            if not self.owner_id:
+                logger.error("Immich did not return a user ID for this API key")
+                return False
+
+        stored_owner = self.state_manager.get_owner_id()
+        if stored_owner is not None and stored_owner != self.owner_id:
+            logger.warning(
+                "State file %s belongs to Immich user %s, not %s (were API keys "
+                "reordered?). Clearing its asset cache for a full re-sync.",
+                self.state_manager.state_file_path,
+                stored_owner,
+                self.owner_id,
+            )
+            self.state_manager.reset_assets()
+        elif stored_owner is None:
+            cached_ids = self.state_manager.get_asset_ids()
+            if cached_ids:
+                logger.info(
+                    "Checking %d cached assets for entries owned by other users "
+                    "(one-time upgrade)",
+                    len(cached_ids),
+                )
+                foreign: set[str] = set()
+                try:
+                    for batch in self.client.get_all_assets_paginated(None):
+                        for asset in batch:
+                            asset_id = asset.get("id")
+                            if (
+                                asset_id in cached_ids
+                                and asset.get("ownerId") != self.owner_id
+                            ):
+                                foreign.add(asset_id)
+                except Exception:
+                    logger.exception(
+                        "Asset enumeration failed during the ownership check")
+                    return False
+                for asset_id in foreign:
+                    self.state_manager.remove_asset_metadata(asset_id)
+                logger.info(
+                    "Removed %d cached assets owned by other users from state",
+                    len(foreign),
+                )
+
+        self.state_manager.set_owner_id(self.owner_id)
+        self._owner_scope_ready = True
+        return True
+
+    def _owned_by_account(self, asset: Dict[str, Any]) -> bool:
+        """Return True if ``asset`` belongs to this account's Immich user.
+
+        With no owner configured (direct construction in tests) every asset
+        counts as owned; run_sync and repair_checksums always set one.
+        """
+        return self.owner_id is None or asset.get("ownerId") == self.owner_id
 
     # ----- Immich checksum maintenance -----
 
@@ -280,6 +383,11 @@ class SyncEngine:
             (checksums now matching, assets that could not be fixed, excluding
             duplicates)
         """
+        if not self._ensure_owner_scope():
+            logger.error("Checksum repair skipped: account owner unknown")
+            self._repair_result = "skipped (account owner unknown)"
+            return 0, 0
+
         conn = self._checksum_conn()
         if conn is None:
             logger.error("Checksum repair skipped: no database connection")
@@ -374,6 +482,12 @@ class SyncEngine:
             .replace("+00:00", "Z")
         )
 
+        self._other_owner_skipped = 0
+        if not self._ensure_owner_scope():
+            logger.error("Account owner unknown; skipping this sync to avoid "
+                         "writing files owned by other users")
+            return 0, 1
+
         last_sync = self.state_manager.get_last_sync_time()
         if last_sync is None:
             last_sync = "1800-01-01T00:00:00.000Z"
@@ -382,7 +496,9 @@ class SyncEngine:
             logger.info("Incremental sync since %s", last_sync)
 
         try:
-            asset_album_map = self.client.build_asset_album_map()
+            asset_album_map = self.client.build_asset_album_map(
+                owner_id=self.owner_id
+            )
         except Exception:
             logger.exception("Cannot build asset-album map; aborting this sync")
             return 0, 1
@@ -443,6 +559,8 @@ class SyncEngine:
                 skipped_mislabeled += 1
             elif result is ProcessResult.ASSET_NOT_FOUND:
                 skipped_not_found += 1
+            elif result is ProcessResult.SKIPPED_OTHER_OWNER:
+                self._other_owner_skipped += 1
             elif result is ProcessResult.ERROR:
                 errors += 1
 
@@ -466,6 +584,7 @@ class SyncEngine:
             "Skipped (read-only video): %d\n"
             "Skipped (mislabeled/unwriteable): %d\n"
             "Skipped (not found / deleted): %d\n"
+            "Skipped (owned by another user): %d\n"
             "Checksum repair (startup): %s\n"
             "Checksums updated after writes: %d\n"
             "Checksums not updated after writes: %d\n"
@@ -481,6 +600,7 @@ class SyncEngine:
             skipped_read_only,
             skipped_mislabeled,
             skipped_not_found,
+            self._other_owner_skipped,
             self._repair_result or "not run",
             self._checksums_updated,
             self._checksums_failed,
@@ -526,8 +646,13 @@ class SyncEngine:
         for batch in self.client.get_all_assets_paginated(last_sync):
             for asset in batch:
                 asset_id = asset.get("id")
-                if asset_id:
-                    asset_ids.add(asset_id)
+                if not asset_id:
+                    continue
+                if not self._owned_by_account(asset):
+                    # Partner asset (Immich partner sharing): not ours to write.
+                    self._other_owner_skipped += 1
+                    continue
+                asset_ids.add(asset_id)
 
         # Check both current album members and cached assets. The second group
         # is important: it detects an asset removed from its last album.
@@ -568,6 +693,17 @@ class SyncEngine:
         except Exception:
             logger.exception("Fetching asset %s failed", asset_id)
             return ProcessResult.ERROR
+
+        if not self._owned_by_account(asset):
+            # Safety net: candidates are already filtered, but never write a
+            # file owned by another user. Drop any stale state entry too.
+            logger.debug(
+                "Asset %s is owned by user %s, not %s; skipping",
+                asset_id, asset.get("ownerId"), self.owner_id,
+            )
+            if not self.exif_writer.dry_run:
+                self.state_manager.remove_asset_metadata(asset_id)
+            return ProcessResult.SKIPPED_OTHER_OWNER
 
         metadata = self._map_asset_to_metadata(asset, asset_album_map)
 

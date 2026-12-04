@@ -91,8 +91,15 @@ class _FakeWriter:
 class _FakeState:
     dry_run = False
 
-    def __init__(self, metadata):
+    def __init__(self, metadata, owner_id="user-1"):
         self.metadata = metadata
+        self.owner_id = owner_id
+
+    def get_owner_id(self):
+        return self.owner_id
+
+    def set_owner_id(self, owner_id):
+        self.owner_id = owner_id
 
     def get_asset_ids(self):
         return set(self.metadata)
@@ -117,6 +124,7 @@ class SyncEngineDuplicateCountTests(unittest.TestCase):
             exif_writer=_FakeWriter(self.outcomes),
             state_manager=_FakeState(metadata),
             path_mappings=[("/upload", self.tmp.name)],
+            owner_id="user-1",
         )
         self.engine._checksum_conn = lambda: _FakeConn()
 

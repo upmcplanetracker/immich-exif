@@ -238,8 +238,8 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | Variable | Required | Default | Description |
 |---|---|---|---|
 | `IMMICH_URL` | **Yes** | — | Immich base URL, e.g. `http://immich-server:2283`. Must start with `http://` or `https://`. A trailing `/api` is optional. |
-| `IMMICH_API_KEYS` | **Yes †** | — | Comma-separated list of Immich API keys (one per user account). Each key runs an independent sync cycle with its own state file. |
-| `IMMICH_API_KEY` | **Yes †** | — | Single API key fallback for one-account installations. Used only if `IMMICH_API_KEYS` is not set. |
+| `IMMICH_API_KEYS` | **Yes †** | — | One Immich API key, or a comma-separated list (one per user account). Each key runs an independent sync cycle with its own state file and only touches files owned by that key's user. |
+| `IMMICH_API_KEY` | **Yes †** | — | Alias of `IMMICH_API_KEYS` — accepts one key or a comma-separated list, exactly the same way. |
 | `PATH_MAPPINGS` | No | — | Comma- or newline-separated `immich_prefix=local_prefix` pairs. Not needed if mount paths match `immich-server`. |
 | `SYNC_INTERVAL` | No | `900` | Seconds between sync cycles. `900` = 15 minutes. |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
@@ -251,7 +251,7 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `ENCODE_FACES` | No | `0` | If `1`, fetches faces from Immich and writes the names of recognised people to `XMP:PersonInImage`. Face boxes are not written. The API key needs the `face.read` permission. See [Face Data](#face-data). |
 | `CHECKSUM_REPAIR` | No | `0` | If `1`, fixes Immich checksum mismatches left by older versions, once per account at container start. Set back to `0` afterwards. See [Checksum Repair](#checksums). |
 
-† At least one of `IMMICH_API_KEYS` or `IMMICH_API_KEY` is required. If both are set, `IMMICH_API_KEYS` takes precedence.
+† At least one key is required, in `IMMICH_API_KEYS`, `IMMICH_API_KEY`, or both. The two names are interchangeable: if both are set, their keys are combined (`IMMICH_API_KEYS` first) and duplicates are ignored.
 
 <a id="config-db"></a>
 
@@ -302,7 +302,8 @@ IMMICH_API_KEYS=key_user1,key_user2
 ```
 
 - **Independent account sync** — each key is a distinct Immich user identity; a full incremental sync runs for each account in sequence every cycle.
-- **Per-account state isolation** — Account 1 uses `STATE_FILE`; subsequent accounts write to `sync_state.account-2.json`, `.account-3.json`, etc.
+- **Owner-scoped writes** — each key only writes files owned by its own Immich user. Immich's search also returns a partner's photos when partner sharing has *Show in timeline* on, and shared albums contain other users' photos; those are skipped (the run summary counts them under *Skipped (owned by another user)*). Your own photos in someone else's shared album still get that album's name as a keyword. To cover a partner's library, add their own API key.
+- **Per-account state isolation** — Account 1 uses `STATE_FILE`; subsequent accounts write to `sync_state.account-2.json`, `.account-3.json`, etc. Each state file records which Immich user it belongs to; if keys are reordered so a state file now maps to a different user, its cache is cleared and that account does a full re-sync. Keep the key order stable to avoid this.
 - **Fault isolation** — if one account errors, it is logged and skipped; remaining accounts sync normally.
 - **Transient retries** — 5xx and connection errors retry with exponential backoff and jitter.
 

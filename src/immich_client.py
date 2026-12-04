@@ -311,9 +311,20 @@ class ImmichApiClient:
             else:
                 break
 
-    def build_asset_album_map(self) -> Dict[str, List[str]]:
-        """Map asset IDs to album names using album-scoped metadata search."""
+    def build_asset_album_map(
+        self, owner_id: Optional[str] = None,
+    ) -> Dict[str, List[str]]:
+        """Map asset IDs to album names using album-scoped metadata search.
+
+        Args:
+            owner_id: If given, only assets owned by this Immich user are
+                mapped. Shared albums can contain other users' assets, and
+                those must not be queued for this account's sync. The user's
+                own assets in someone else's shared album are kept, so they
+                still receive that album's name as a keyword.
+        """
         asset_album_map: Dict[str, List[str]] = {}
+        other_owner_ids: set[str] = set()
         albums = self.get_all_albums()  # raises on failure
         total = len(albums)
         for index, album in enumerate(albums, start=1):
@@ -327,10 +338,14 @@ class ImmichApiClient:
                 for batch in self.get_album_assets_paginated(album_id):
                     for asset in batch:
                         aid = asset.get('id')
-                        if aid:
-                            names = asset_album_map.setdefault(aid, [])
-                            if album_name not in names:
-                                names.append(album_name)
+                        if not aid:
+                            continue
+                        if owner_id is not None and asset.get('ownerId') != owner_id:
+                            other_owner_ids.add(aid)
+                            continue
+                        names = asset_album_map.setdefault(aid, [])
+                        if album_name not in names:
+                            names.append(album_name)
             except Exception as e:
                 # A partial album map is unsafe: the sync engine could mistake
                 # an inaccessible album for a real membership removal and
@@ -349,4 +364,7 @@ class ImmichApiClient:
                             index, total, len(asset_album_map))
         logger.info("Asset-album map: %d assets across %d albums",
                     len(asset_album_map), total)
+        if other_owner_ids:
+            logger.info("Asset-album map: ignored %d assets owned by other users "
+                        "(shared albums)", len(other_owner_ids))
         return asset_album_map

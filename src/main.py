@@ -139,8 +139,10 @@ def main():
                     # Resolve the Immich display name for this key once up front
                     # so every subsequent log line identifies the account by name
                     # rather than a positional index.
+                    owner_id = None
                     try:
                         user_info = client.get_current_user()
+                        owner_id = user_info.get('id') or None
                         account_name = (
                             user_info.get('name')
                             or user_info.get('email')
@@ -169,6 +171,9 @@ def main():
                         exif_writer,
                         state_manager,
                         path_mappings=config.path_mappings,
+                        # None makes the engine retry the lookup itself and
+                        # skip the account if the owner still can't be found.
+                        owner_id=owner_id,
                     )
 
                     if checksum_repair and run_number == 1:
