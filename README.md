@@ -76,7 +76,7 @@ After each EXIF write that changes a file, the new SHA-1 checksum is computed fr
 | Non-destructive face names | Never removes names added by other tools; a failed face lookup never erases names |
 | Multi-arch image | Published for `linux/amd64` and `linux/arm64` |
 | Hardened container | Runs as a non-root user; works with a read-only root filesystem and `cap_drop: ALL` |
-| Always-current ExifTool | The image build downloads the newest ExifTool release |
+| Current, pinned ExifTool | Upstream ExifTool pinned by version and SHA-256; a weekly workflow opens a PR for each new release |
 
 ## Requirements
 
@@ -555,13 +555,16 @@ docker buildx build --platform linux/amd64,linux/arm64 -t immich-exif .
 | `PYTHON_IMAGE` | `python:3.15-slim` | Base image for both build stages |
 | `APP_UID` | `1000` | UID of the unprivileged `app` user |
 | `APP_GID` | `1000` | GID of the unprivileged `app` group |
-| `EXIFTOOL_BASE_URL` | `https://exiftool.org` | Where `ver.txt` and the ExifTool tarball are fetched from (SourceForge is the fallback for the tarball) |
+| `EXIFTOOL_VERSION` | pinned, e.g. `13.65` | ExifTool release to install |
+| `EXIFTOOL_SHA256` | checksum of that release | SHA-256 of `Image-ExifTool-<version>.tar.gz`; the build fails if the download doesn't match |
 
 ### ExifTool version
 
-The `Dockerfile` downloads the **current** ExifTool release from exiftool.org at build time, in a separate first stage so `curl` is not in the final image. ExifTool is pure Perl, so nothing is compiled — the release is unpacked to `/opt/exiftool` and linked onto `PATH`. Debian's packaged ExifTool lags well behind upstream, which is why it is not used.
+The `Dockerfile` installs a **pinned** upstream ExifTool release (`EXIFTOOL_VERSION`), in a separate first stage so `curl` is not in the final image. The tarball comes from SourceForge, with CPAN as the fallback; both keep every past release. It is checked against `EXIFTOOL_SHA256` before it is unpacked. ExifTool is pure Perl, so nothing is compiled — the release is unpacked to `/opt/exiftool` and linked onto `PATH`. Debian's packaged ExifTool lags well behind upstream, which is why it is not used.
 
-`ver.txt` is fetched with `ADD`, so a new ExifTool release changes that layer and forces a fresh download, even with a warm build cache. Rebuild to pick up a new release. To pin a specific version, delete the `ADD …/ver.txt` line and set `version="13.64"` in the `RUN` step that follows.
+**Updates.** Dependabot can't track ExifTool, so the **Update ExifTool** workflow (`.github/workflows/update-exiftool.yml`) does it instead. It runs every Monday and can also be started by hand from the Actions tab. When https://exiftool.org/ver.txt lists a newer release, it downloads the tarball and verifies it against the official `checksums-<version>.txt`. Then it opens a PR that bumps `EXIFTOOL_VERSION` and `EXIFTOOL_SHA256`. Merge it and tag a release to ship the new ExifTool. The workflow needs **Settings → Actions → General → Allow GitHub Actions to create and approve pull requests** turned on.
+
+Because the version is pinned, the build cache reuses the ExifTool layer until the pin changes. To build with another version, pass both values: `--build-arg EXIFTOOL_VERSION=13.64 --build-arg EXIFTOOL_SHA256=<sha256>`.
 
 To confirm what's in a built image:
 

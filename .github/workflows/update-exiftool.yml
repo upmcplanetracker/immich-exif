@@ -1,0 +1,148 @@
+name: Update ExifTool
+
+# Dependabot can't track ExifTool (it is a tarball download, not a package),
+# so this does the same job: once a week it compares the version pinned in
+# the Dockerfile (EXIFTOOL_VERSION / EXIFTOOL_SHA256) with the latest release
+# listed at https://exiftool.org/ver.txt. If they differ, or the pinned
+# checksum is wrong, it downloads the tarball, verifies its SHA-256 against
+# the official https://exiftool.org/checksums-<version>.txt, and opens a PR
+# that bumps both values. Merging that PR and tagging a release ships it.
+#
+# Can also be run manually: Actions tab -> "Update ExifTool" -> Run workflow.
+#
+# Requires: Settings -> Actions -> General -> Workflow permissions ->
+# "Allow GitHub Actions to create and approve pull requests".
+on:
+  schedule:
+    # Mondays 10:17 UTC (05:17/06:17 New York), alongside Dependabot.
+    - cron: "17 10 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: update-exiftool
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Compare pinned and latest versions
+        id: check
+        run: |
+          set -euo pipefail
+          current_version="$(sed -n 's/^ARG EXIFTOOL_VERSION=//p' Dockerfile)"
+          current_sha="$(sed -n 's/^ARG EXIFTOOL_SHA256=//p' Dockerfile)"
+          if [ -z "$current_version" ] || [ -z "$current_sha" ]; then
+            echo "::error::EXIFTOOL_VERSION / EXIFTOOL_SHA256 ARG lines not found in Dockerfile"
+            exit 1
+          fi
+
+          latest="$(curl -fsSL --retry 3 https://exiftool.org/ver.txt | tr -d '[:space:]')"
+          if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Unexpected ver.txt contents: '${latest}'"
+            exit 1
+          fi
+          echo "Pinned: ${current_version}  Latest: ${latest}"
+
+          # Official checksum for the latest release.
+          sums="$(curl -fsSL --retry 3 "https://exiftool.org/checksums-${latest}.txt")"
+          tarball="Image-ExifTool-${latest}.tar.gz"
+          official_sha="$(printf '%s\n' "$sums" \
+            | sed -n "s/^SHA2-256(${tarball//./\\.})= *\([0-9a-f]\{64\}\).*/\1/p" | head -n1)"
+          if [ -z "$official_sha" ]; then
+            echo "::error::No SHA2-256 line for ${tarball} in checksums-${latest}.txt"
+            exit 1
+          fi
+
+          if [ "$latest" = "$current_version" ] && [ "$official_sha" = "$current_sha" ]; then
+            echo "Dockerfile already pins ExifTool ${latest} with the official checksum."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Download from the same mirrors the Dockerfile uses and make sure
+          # the bytes really match the official checksum before proposing it.
+          downloaded=""
+          for url in \
+              "https://sourceforge.net/projects/exiftool/files/${tarball}/download" \
+              "https://cpan.metacpan.org/authors/id/E/EX/EXIFTOOL/${tarball}"; do
+            if curl -fsSL --retry 3 --max-time 300 "$url" -o /tmp/et.tgz \
+               && echo "${official_sha}  /tmp/et.tgz" | sha256sum -c -; then
+              downloaded="$url"; break
+            fi
+            echo "Download or checksum failed: ${url}"
+          done
+          if [ -z "$downloaded" ]; then
+            # A brand-new release can take a while to reach the mirrors;
+            # next week's run (or a manual one) will pick it up.
+            echo "::warning::ExifTool ${latest} is not downloadable with a matching checksum yet; skipping."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tar -tzf /tmp/et.tgz "Image-ExifTool-${latest}/exiftool" > /dev/null
+
+          {
+            echo "update=true"
+            echo "current_version=${current_version}"
+            echo "latest=${latest}"
+            echo "sha=${official_sha}"
+            echo "source=${downloaded}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Open pull request
+        if: steps.check.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CURRENT: ${{ steps.check.outputs.current_version }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          SHA: ${{ steps.check.outputs.sha }}
+          SOURCE: ${{ steps.check.outputs.source }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          branch="deps/exiftool-${LATEST}-${SHA:0:8}"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            echo "Branch ${branch} already exists; a PR for this update is already open or was closed on purpose."
+            exit 0
+          fi
+
+          sed -i \
+            -e "s/^ARG EXIFTOOL_VERSION=.*/ARG EXIFTOOL_VERSION=${LATEST}/" \
+            -e "s/^ARG EXIFTOOL_SHA256=.*/ARG EXIFTOOL_SHA256=${SHA}/" \
+            Dockerfile
+          git diff --stat
+
+          if [ "$CURRENT" = "$LATEST" ]; then
+            title="deps(exiftool): correct ExifTool ${LATEST} checksum"
+          else
+            title="deps(exiftool): bump ExifTool from ${CURRENT} to ${LATEST}"
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git commit -am "$title"
+          git push origin "$branch"
+
+          body="$(cat <<EOF
+          Updates the pinned ExifTool in the Dockerfile.
+
+          | | Version | SHA-256 |
+          |---|---|---|
+          | before | \`${CURRENT}\` | (previous pin) |
+          | after | \`${LATEST}\` | \`${SHA}\` |
+
+          - Checksum taken from https://exiftool.org/checksums-${LATEST}.txt and verified against the tarball downloaded from ${SOURCE}.
+          - Release notes: https://exiftool.org/history.html
+
+          Merge, then tag a release to publish an image with the new ExifTool.
+          EOF
+          )"
+          gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body"
