@@ -5,7 +5,7 @@
 ARG PYTHON_IMAGE=python:3.15-slim
 
 # -----------------------------------------------------------------------------
-# Stage 1: fetch the latest ExifTool release.
+# Stage 1: fetch the pinned ExifTool release.
 #
 # ExifTool is pure Perl: the release tarball already contains the `exiftool`
 # script plus its `lib/` directory, so nothing needs compiling (no `make`).
@@ -13,27 +13,38 @@ ARG PYTHON_IMAGE=python:3.15-slim
 # -----------------------------------------------------------------------------
 FROM ${PYTHON_IMAGE} AS exiftool
 
-# Where ver.txt and the tarball are published. Only overridden for testing.
-ARG EXIFTOOL_BASE_URL=https://exiftool.org
+# Pinned ExifTool version and the SHA-256 of its tarball, as published in
+# https://exiftool.org/checksums-<version>.txt. Bumped by the "Update
+# ExifTool" workflow (.github/workflows/update-exiftool.yml), which opens a
+# PR when a new release appears. Keep both lines in this exact form; that
+# workflow edits them with sed.
+ARG EXIFTOOL_VERSION=13.65
+ARG EXIFTOOL_SHA256=bf3b7b3ab7da81a22245f53b77929cddcb1c5d22aeb9d77bb55905e265338b01
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && rm -rf /var/lib/apt/lists/*
 
-# Cache buster: BuildKit re-fetches a remote ADD on every build and only reuses
-# the cached layers below if the file's content is unchanged. A new ExifTool
-# release changes ver.txt, which forces a fresh download. (A plain
-# `RUN curl .../ver.txt` would be cached forever by the GHA build cache.)
-ADD ${EXIFTOOL_BASE_URL}/ver.txt /tmp/exiftool-ver.txt
-
-# exiftool.org only hosts the current tarball; SourceForge is the fallback
-# mirror. Extracted to /opt/exiftool as-is (script + lib/ side by side).
+# exiftool.org no longer serves tarballs itself. SourceForge (the official
+# download link) and CPAN both keep every past release, so a pinned version
+# stays downloadable. Each candidate must match the pinned checksum; that
+# also rejects an HTML error page served with a 200 status. Because the
+# inputs are pinned, BuildKit caches this layer until the version changes.
+# Extracted to /opt/exiftool as-is (script + lib/ side by side).
 RUN set -eu; \
-    version="$(tr -d '[:space:]' < /tmp/exiftool-ver.txt)"; \
-    tarball="Image-ExifTool-${version}.tar.gz"; \
-    echo "Fetching ExifTool ${version}"; \
-    curl -fsSL --retry 3 "${EXIFTOOL_BASE_URL}/${tarball}" -o /tmp/et.tgz \
-      || curl -fsSL --retry 3 "https://sourceforge.net/projects/exiftool/files/${tarball}/download" -o /tmp/et.tgz; \
+    tarball="Image-ExifTool-${EXIFTOOL_VERSION}.tar.gz"; \
+    echo "Fetching ExifTool ${EXIFTOOL_VERSION}"; \
+    ok=""; \
+    for url in \
+        "https://sourceforge.net/projects/exiftool/files/${tarball}/download" \
+        "https://cpan.metacpan.org/authors/id/E/EX/EXIFTOOL/${tarball}"; do \
+      if curl -fsSL --retry 3 --connect-timeout 20 --max-time 300 "$url" -o /tmp/et.tgz \
+         && echo "${EXIFTOOL_SHA256}  /tmp/et.tgz" | sha256sum -c -; then \
+        ok=1; echo "Downloaded from ${url}"; break; \
+      fi; \
+      echo "Download or checksum failed: ${url}" >&2; \
+    done; \
+    test -n "$ok" || { echo "Could not fetch a verified ${tarball}" >&2; exit 1; }; \
     mkdir -p /opt/exiftool; \
     tar -xzf /tmp/et.tgz -C /opt/exiftool --strip-components=1; \
     rm -f /tmp/et.tgz; \

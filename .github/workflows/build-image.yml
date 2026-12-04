@@ -4,7 +4,7 @@ name: Build and Publish Immich EXIF
 # release), publishing :X.Y.Z, :X.Y and :latest.
 # Can also be run manually: Actions tab -> "Build and Publish Immich EXIF" ->
 # Run workflow. Pick the default branch to publish :latest, or a v* tag to
-# publish :X.Y.Z, :X.Y and :latest. Each run also pulls the newest ExifTool release.
+# publish :X.Y.Z, :X.Y and :latest. ExifTool comes from the version pinned in the Dockerfile (see update-exiftool.yml).
 on:
   push:
     tags:
