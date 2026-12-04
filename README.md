@@ -65,7 +65,7 @@ After each EXIF write that changes a file, the new SHA-1 checksum is computed fr
 | Per-file diff | Only writes tags that actually changed |
 | Non-destructive keywords | Never removes keywords you added yourself |
 | Correct GPS handling | Absolute values plus explicit N/S/E/W reference tags |
-| Date conversion | ISO 8601 → EXIF dates; refuses garbage dates |
+| Date conversion | ISO 8601 → EXIF dates in the photo's own time zone (local time + `OffsetTime*`; videos in UTC per the QuickTime spec); refuses garbage dates |
 | JPEG-in-HEIC detection | Atomic staged writes |
 | Dry-run and backup modes | Safe first runs |
 | Atomic state writes | Corrupt state is quarantined, not discarded |
