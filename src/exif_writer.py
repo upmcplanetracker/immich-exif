@@ -6,7 +6,9 @@
 #   * Keywords: only keywords that are BOTH on disk AND in
 #     previous_metadata['albums'] are removable. Anything else is preserved.
 #   * GPS: written with abs(value) + explicit N/S/E/W Ref tags.
-#   * Dates: ISO 8601 is normalized to EXIF 'YYYY:MM:DD HH:MM:SS'.
+#   * Dates: ISO 8601 is normalized to EXIF 'YYYY:MM:DD HH:MM:SS'. Photos keep
+#     their local wall clock plus OffsetTime*; QuickTime dates are written
+#     in UTC, as the QuickTime spec requires.
 #   * JPEG data stored under a HEIC-family extension is staged as a .jpg
 #     during metadata writes, then atomically put back under its original name.
 #   * Non-.webp files containing RIFF/WebP data are skipped with a warning.
@@ -26,7 +28,7 @@ import os
 import shutil
 import tempfile
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from exiftool import ExifToolHelper
@@ -1087,7 +1089,14 @@ class ExifWriter:
         ]
 
     @staticmethod
-    def _normalize_datetime(raw: str) -> Tuple[str, Optional[str]]:
+    def _normalize_datetime(raw: str, to_utc: bool = False) -> Tuple[str, Optional[str]]:
+        """Convert a date string to EXIF 'YYYY:MM:DD HH:MM:SS' plus offset.
+
+        An ISO 8601 value with an offset keeps its own wall clock and
+        returns that offset (e.g. '+07:00'). With to_utc=True (QuickTime,
+        whose dates are UTC by spec) an offset-aware value is converted to
+        UTC first; naive values are left as they are.
+        """
         if not raw:
             return '', None
         s = str(raw).strip()
@@ -1100,6 +1109,8 @@ class ExifWriter:
 
         try:
             dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
+            if to_utc and dt.utcoffset() is not None:
+                dt = dt.astimezone(timezone.utc)
             exif_str = dt.strftime('%Y:%m:%d %H:%M:%S')
             offset: Optional[str] = None
             if dt.utcoffset() is not None:
@@ -1121,7 +1132,7 @@ class ExifWriter:
         if cur_raw == prev_raw:
             return []
 
-        cur, offset = self._normalize_datetime(cur_raw)
+        cur, offset = self._normalize_datetime(cur_raw, to_utc=is_video)
         if cur_raw and not cur:
             return []
 

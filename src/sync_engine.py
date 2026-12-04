@@ -1,10 +1,12 @@
 import logging
 import os
+import re
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
@@ -15,6 +17,99 @@ from .state_manager import StateManager
 
 
 logger = logging.getLogger(__name__)
+
+# Fixed-offset zone names as Immich stores them in exifInfo.timeZone,
+# e.g. "UTC+7", "UTC-5", "UTC+5:30", "UTC+05:30" (also "GMT+…" or a bare
+# "+07:00"). IANA names such as "Asia/Bangkok" are handled separately.
+_FIXED_OFFSET_RE = re.compile(
+    r"^(?:UTC|GMT)?\s*([+-])(\d{1,2})(?::?(\d{2}))?$", re.IGNORECASE
+)
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    """Parse an Immich ISO 8601 timestamp; return None if it isn't one."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _parse_time_zone(name: str) -> Optional[tzinfo]:
+    """Turn an Immich exifInfo.timeZone value into a tzinfo.
+
+    Accepts "UTC"/"GMT", fixed offsets ("UTC+7", "UTC-03:30", "+07:00") and
+    IANA names ("Asia/Bangkok"). Returns None when the name is not
+    recognised or the IANA database is unavailable.
+    """
+    name = name.strip()
+    if name.upper() in ("UTC", "GMT", "Z"):
+        return timezone.utc
+    match = _FIXED_OFFSET_RE.match(name)
+    if match:
+        sign, hours, minutes = match.groups()
+        delta = timedelta(hours=int(hours), minutes=int(minutes or 0))
+        if delta >= timedelta(hours=24):
+            return None
+        return timezone(-delta if sign == "-" else delta)
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+
+
+def _localize_date_time(
+    date_time_original: Any, time_zone: Any, local_date_time: Any = None
+) -> str:
+    """Return the capture time as local wall clock, for writing to EXIF.
+
+    Immich's API returns exifInfo.dateTimeOriginal in UTC, with the
+    original zone kept separately in exifInfo.timeZone. Writing the UTC
+    value as-is shifts the photo's wall clock and claims a +00:00 offset
+    (issue #12). This converts the instant back to the asset's own zone:
+
+    * timeZone known  -> "2025-02-18T10:22:20+07:00" (local time + offset)
+    * timeZone set but not resolvable -> offset taken from Immich's
+      localDateTime (which Immich computed with that zone)
+    * no timeZone -> naive "2025-02-18T03:22:20". Immich stores such files'
+      wall clock as if it were UTC, so this is the original wall clock and
+      no offset is invented.
+
+    Values that do not parse are returned unchanged so the writer's own
+    validation (and warning) still applies.
+    """
+    if not date_time_original:
+        return ""
+    instant = _parse_iso(date_time_original)
+    if instant is None:
+        return str(date_time_original)
+    if instant.tzinfo is None:
+        # Immich always sends UTC; treat a naive value the same way.
+        instant = instant.replace(tzinfo=timezone.utc)
+
+    tz_name = str(time_zone).strip() if time_zone else ""
+    if not tz_name:
+        return instant.astimezone(timezone.utc).replace(tzinfo=None).isoformat()
+
+    tz = _parse_time_zone(tz_name)
+    if tz is None:
+        local = _parse_iso(local_date_time)
+        if local is not None:
+            # localDateTime is the local wall clock serialised with a "Z";
+            # the difference to the UTC instant is the zone's offset.
+            offset = local.replace(tzinfo=None) - instant.astimezone(
+                timezone.utc
+            ).replace(tzinfo=None)
+            if abs(offset) < timedelta(hours=24):
+                tz = timezone(offset)
+    if tz is None:
+        logger.warning(
+            "Unrecognised time zone %r; writing capture date as UTC", tz_name
+        )
+        tz = timezone.utc
+
+    return instant.astimezone(tz).isoformat()
 
 
 class ProcessResult(Enum):
@@ -501,7 +596,11 @@ class SyncEngine:
             "description": exif.get("description") or "",
             "latitude": exif.get("latitude"),
             "longitude": exif.get("longitude"),
-            "date_time": exif.get("dateTimeOriginal") or "",
+            "date_time": _localize_date_time(
+                exif.get("dateTimeOriginal"),
+                exif.get("timeZone"),
+                asset.get("localDateTime"),
+            ),
             "original_path": asset.get("originalPath") or "",
             # Populated by _process_asset when encode_faces is enabled;
             # None here so the key is always present in the persisted state
