@@ -419,6 +419,7 @@ The run summary reports the results:
 Checksum repair (startup): not run
 Checksums updated after writes: 12
 Checksums not updated after writes: 0
+Checksums left unchanged (duplicate files): 0
 ```
 
 In dry-run mode the intended change is logged and nothing in the database is touched.
@@ -431,13 +432,25 @@ Versions before this feature, or runs without the DB variables, leave stale chec
 2. On the first cycle, before each account's sync, `immich-exif` reads Immich's checksum-mismatch report, re-hashes those files and updates their checksums. Older Immich versions without an integrity report get every asset in the state file re-hashed instead.
 3. Check the run summary for each account:
    ```text
-   Checksum repair (startup): 1834 now match, 0 not fixed
+   Checksum repair (startup): 1834 now match, 0 not fixed, 0 duplicate files
    ```
 4. Set `CHECKSUM_REPAIR=0`. New writes keep checksums current by themselves.
 
 Only assets in that account's state file — ones `immich-exif` has handled — are repaired. A file changed or damaged by something else is never given a fresh checksum that would hide the problem. Restarting with `CHECKSUM_REPAIR=1` still set is harmless, but rereads the report every time.
 
-Assets reported as `not fixed` are usually ones whose file is missing (check your volume mounts) or whose new checksum matches another asset owned by the same user (a duplicate file).
+Assets reported as `not fixed` are usually ones whose file is missing (check your volume mounts).
+
+### Duplicate files
+
+Immich allows each checksum only once per user. Sometimes two of a user's assets are copies of the same photo (often named `IMG_1234.jpg` and `IMG_1234+1.jpg`) that differed only in metadata. After `immich-exif` writes the same metadata into both, they can become byte-identical. The checksum update for the second copy is then refused, and that asset keeps its old checksum. The files themselves are fine.
+
+These assets are counted as `duplicate files`, not as failures. They are listed only at `LOG_LEVEL=DEBUG`, and one warning per run gives the total:
+
+```text
+WARNING - Checksum repair: 183 assets are byte-identical duplicates of another asset owned by the same user, ...
+```
+
+To clear them, remove the extra copies in Immich under **Utilities → Review duplicates**. Run the **Duplicate Detection** job first if that list is empty.
 
 ## Verifying a File After a Run
 

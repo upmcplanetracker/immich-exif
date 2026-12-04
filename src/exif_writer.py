@@ -18,7 +18,9 @@
 #     only then should callers run update_immich_checksum().
 #   * update_immich_checksum() only rewrites content-SHA-1 checksums
 #     (never path-based external-library ones) and adapts to the
-#     `asset` / legacy `assets` table name.
+#     `asset` / legacy `assets` table name. A conflict with a byte-identical
+#     duplicate sets last_checksum_duplicate and is logged at DEBUG only;
+#     SyncEngine reports one total per run.
 #   * Faces (ENCODE_FACES=1, default 0): only XMP:PersonInImage is written.
 #     MWG RegionInfo is never written or cleared — a half-cleared RegionInfo
 #     crashes Immich's AssetExtractMetadata job (hasTaggedFaces).
@@ -142,6 +144,11 @@ class ExifWriter:
         # True only when the most recent write_metadata() call changed the
         # bytes of the target file (so its Immich checksum is now stale).
         self.last_write_modified_file: bool = False
+        # True when the most recent update_immich_checksum() call was refused
+        # because another asset of the same owner already has the file's new
+        # checksum, i.e. the two files are byte-identical duplicates. Callers
+        # count these separately from real failures.
+        self.last_checksum_duplicate: bool = False
         # Internal: whether the last _perform_write_passes() run changed the
         # file it was given (which may be a staging copy, not the original).
         self._last_passes_modified: bool = False
@@ -497,8 +504,12 @@ class ExifWriter:
         Returns:
             ``True``  — checksum now matches the file (updated, already
             current, or dry-run logged).
-            ``False`` — skipped or failed; reason logged.
+            ``False`` — skipped or failed; reason logged. When the cause is a
+            byte-identical duplicate (another asset of the same owner already
+            has this checksum), :attr:`last_checksum_duplicate` is set and the
+            asset is only logged at DEBUG; callers report a total instead.
         """
+        self.last_checksum_duplicate = False
         if not asset_id:
             logger.warning(
                 "update_immich_checksum: asset_id is empty for %s — skipped",
@@ -555,7 +566,8 @@ class ExifWriter:
 
         except Exception as exc:
             if getattr(exc, 'sqlstate', None) == _PG_UNIQUE_VIOLATION:
-                logger.warning(
+                self.last_checksum_duplicate = True
+                logger.debug(
                     "update_immich_checksum: another asset owned by the same "
                     "user already has checksum %s (identical file content); "
                     "asset %s left unchanged (file: %s)",
