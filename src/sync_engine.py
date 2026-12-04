@@ -228,8 +228,15 @@ class SyncEngine:
         if self.owner_id is None:
             try:
                 self.owner_id = (self.client.get_current_user() or {}).get("id")
-            except Exception:
-                logger.exception("Could not look up the Immich user for this API key")
+            except Exception as exc:
+                logger.error(
+                    "Could not look up the Immich user for this API key (%s). "
+                    "The key needs the user.read permission so immich-exif only "
+                    "writes that user's own files; add it under User Settings -> "
+                    "API Keys. Skipping this account.",
+                    exc,
+                )
+                logger.debug("User lookup failure details", exc_info=True)
                 return False
             if not self.owner_id:
                 logger.error("Immich did not return a user ID for this API key")

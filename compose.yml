@@ -3,6 +3,9 @@
 # Secrets are read from a `.env` file next to this file (copy .env.example to
 # .env and fill it in). Compose substitutes them below; `:?` makes startup fail
 # with a clear message if one is missing instead of running with a blank key.
+# The API key is the exception: IMMICH_API_KEYS and IMMICH_API_KEY are
+# interchangeable, so both are passed through, and immich-exif itself stops at
+# startup with a clear error if neither one holds a key.
 #
 # Before the first start, create the host folders so they are owned by you
 # (not by root):  mkdir -p ~/immich-exif/logs ~/immich-exif/state
@@ -28,7 +31,9 @@ services:
       TZ: America/New_York
       SYNC_INTERVAL: "21600"  # time in seconds
       IMMICH_URL: http://immich-server:2283
-      IMMICH_API_KEYS: ${IMMICH_API_KEYS:?set IMMICH_API_KEYS in .env}
+      # Set either name (or both) in .env: one key or a comma-separated list.
+      IMMICH_API_KEYS: ${IMMICH_API_KEYS:-}
+      IMMICH_API_KEY: ${IMMICH_API_KEY:-}
       EXIF_DRY_RUN: "1"
       EXIF_KEEP_BACKUPS: "1"
       LOG_FILE: /app/logs/exif-writer.log

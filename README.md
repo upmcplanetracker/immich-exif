@@ -80,7 +80,7 @@ After each EXIF write that changes a file, the new SHA-1 checksum is computed fr
 
 ## Requirements
 
-- A running Immich instance with one or more API keys from **User Settings → API Keys**. You likely only need `asset.read` and `album.read` permissions, plus `face.read` if you enable `ENCODE_FACES`. `user.read` is optional: it lets the logs show each account's name instead of `account-2`. Open an issue if you discover otherwise.
+- A running Immich instance with one or more API keys from **User Settings → API Keys**. You likely only need `asset.read`, `album.read` and `user.read` permissions, plus `face.read` if you enable `ENCODE_FACES`. `user.read` is required: it identifies which Immich user owns the key, so each key only writes that user's own files (and the logs show the account's name). An account whose key lacks it is skipped with an error. Open an issue if you discover otherwise.
 - The Immich upload directory and any External Library directories bind-mounted into the container with read/write access.
 - Network access from the container to `immich-server` (API) and `immich-postgres` (checksum repair) — normally by sharing Immich's container network.
 - ExifTool ≥ 12.57 (tested through 13.68 — the provided Dockerfile downloads the newest release at build time).
@@ -108,7 +108,7 @@ IMMICH_URL=http://immich-server:2283
 IMMICH_API_KEYS=your-api-key-here
 ```
 
-`IMMICH_URL` is the plain server URL (no `/api` needed).
+`IMMICH_URL` is the plain server URL (no `/api` needed). `IMMICH_API_KEY` works exactly the same as `IMMICH_API_KEYS`; use whichever you prefer.
 
 By default, `immich-exif` resolves the `originalPath` reported by Immich directly on disk. Mounting volumes at the **exact same container paths** used by `immich-server` (e.g. `/usr/src/app/upload`) requires zero path configuration. If your paths differ, map them with `PATH_MAPPINGS`:
 
@@ -275,7 +275,9 @@ Environment=DB_HOSTNAME=immich-postgres
 
 ```yaml
 environment:
-  IMMICH_API_KEYS: ${IMMICH_API_KEYS:?set IMMICH_API_KEYS in .env}
+  # Either name works; pass both so whichever one is in .env reaches the container.
+  IMMICH_API_KEYS: ${IMMICH_API_KEYS:-}
+  IMMICH_API_KEY: ${IMMICH_API_KEY:-}
   DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
 ```
 
