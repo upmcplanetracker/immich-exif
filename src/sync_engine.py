@@ -18,6 +18,29 @@ from .state_manager import StateManager
 
 logger = logging.getLogger(__name__)
 
+# Shown once per run when checksum updates hit byte-identical duplicates.
+_DUPLICATES_HINT = (
+    "%d %s of another asset owned by the same "
+    "user, so Immich's stored checksum was left unchanged (Immich allows "
+    "each checksum only once per user). The files themselves are fine. "
+    "Remove the extra copies in Immich under Utilities -> Review duplicates "
+    "(run the Duplicate Detection job first if the list is empty); the "
+    "warning stops once they are gone. Set LOG_LEVEL=DEBUG to list each asset."
+)
+
+
+def _log_duplicates(count: int, context: str) -> None:
+    """Log one WARNING summarising checksum conflicts with duplicate files."""
+    if count:
+        logger.warning(
+            "%s: " + _DUPLICATES_HINT,
+            context,
+            count,
+            "asset is a byte-identical duplicate"
+            if count == 1
+            else "assets are byte-identical duplicates",
+        )
+
 # Fixed-offset zone names as Immich stores them in exifInfo.timeZone,
 # e.g. "UTC+7", "UTC-5", "UTC+5:30", "UTC+05:30" (also "GMT+…" or a bare
 # "+07:00"). IANA names such as "Asia/Bangkok" are handled separately.
@@ -153,6 +176,9 @@ class SyncEngine:
         self._checksum_disabled = False
         self._checksums_updated = 0
         self._checksums_failed = 0
+        # Writes whose new checksum already belongs to another asset of the
+        # same owner (byte-identical duplicates). Not counted as failures.
+        self._checksum_duplicates = 0
         # One-line result of the last repair_checksums() call for the run
         # summary, or None if no repair has run.
         self._repair_result: Optional[str] = None
@@ -228,7 +254,10 @@ class SyncEngine:
         if self.exif_writer.update_immich_checksum(file_path, asset_id, db_conn=conn):
             self._checksums_updated += 1
             return True
-        self._checksums_failed += 1
+        if self.exif_writer.last_checksum_duplicate:
+            self._checksum_duplicates += 1
+        else:
+            self._checksums_failed += 1
         return False
 
     def repair_checksums(
@@ -243,8 +272,13 @@ class SyncEngine:
         otherwise every asset in the state file is re-hashed (the UPDATE is
         a no-op for checksums that already match).
 
+        Assets whose new checksum already belongs to another asset of the
+        same owner (byte-identical duplicates) are counted separately and
+        reported once, not per asset.
+
         Returns:
-            (checksums now matching, assets that could not be fixed)
+            (checksums now matching, assets that could not be fixed, excluding
+            duplicates)
         """
         conn = self._checksum_conn()
         if conn is None:
@@ -283,6 +317,7 @@ class SyncEngine:
 
         fixed = 0
         failed = 0
+        duplicates = 0
         for index, asset_id in enumerate(candidates, start=1):
             if stop_event is not None and stop_event.is_set():
                 logger.info("Stop requested; checksum repair ended early")
@@ -302,15 +337,24 @@ class SyncEngine:
                 file_path, asset_id, db_conn=conn
             ):
                 fixed += 1
+            elif conn is not None and self.exif_writer.last_checksum_duplicate:
+                duplicates += 1
             else:
                 failed += 1
             if index % 500 == 0:
                 logger.info("Checksum repair progress: %d/%d", index, len(candidates))
 
         logger.info(
-            "Checksum repair complete: %d now match, %d not fixed", fixed, failed
+            "Checksum repair complete: %d now match, %d not fixed, "
+            "%d duplicate files",
+            fixed,
+            failed,
+            duplicates,
         )
-        self._repair_result = f"{fixed} now match, {failed} not fixed"
+        _log_duplicates(duplicates, "Checksum repair")
+        self._repair_result = (
+            f"{fixed} now match, {failed} not fixed, {duplicates} duplicate files"
+        )
         return fixed, failed
 
     def run_sync(
@@ -370,6 +414,7 @@ class SyncEngine:
         interrupted = False
         self._checksums_updated = 0
         self._checksums_failed = 0
+        self._checksum_duplicates = 0
 
         for index, asset_id in enumerate(assets_to_process, start=1):
             if stop_event is not None and stop_event.is_set():
@@ -424,6 +469,7 @@ class SyncEngine:
             "Checksum repair (startup): %s\n"
             "Checksums updated after writes: %d\n"
             "Checksums not updated after writes: %d\n"
+            "Checksums left unchanged (duplicate files): %d\n"
             "Errors: %d\n"
             "Interrupted: %s\n"
             "Duration: %.1f seconds",
@@ -438,10 +484,13 @@ class SyncEngine:
             self._repair_result or "not run",
             self._checksums_updated,
             self._checksums_failed,
+            self._checksum_duplicates,
             errors,
             "Yes" if interrupted else "No",
             duration,
         )
+
+        _log_duplicates(self._checksum_duplicates, "Sync")
 
         if dry_run:
             logger.info("DRY RUN: Persistent state was not changed.")
