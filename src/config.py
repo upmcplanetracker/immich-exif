@@ -1,7 +1,8 @@
 # Configuration loaded entirely from environment variables (or .env).
 # Resolution order:
 #   real environment > .env file > built-in defaults
-# Required: IMMICH_URL and one of IMMICH_API_KEYS / IMMICH_API_KEY.
+# Required: IMMICH_URL and at least one key in IMMICH_API_KEYS and/or
+# IMMICH_API_KEY (the two names are interchangeable; keys from both are merged).
 # Optional: PATH_MAPPINGS (comma/newline-separated 'immich_prefix=local_prefix' pairs).
 import os
 import re
@@ -80,13 +81,22 @@ class Config:
             },
         }
 
-    def _resolve_keys(self) -> List[str]:
-        # IMMICH_API_KEYS takes precedence; IMMICH_API_KEY is a legacy fallback.
-        if raw := os.environ.get('IMMICH_API_KEYS'):
-            return _parse_keys(raw)
-        if raw := os.environ.get('IMMICH_API_KEY'):
-            return _parse_keys(raw)
-        return []
+    @staticmethod
+    def _resolve_keys() -> List[str]:
+        """Return the configured API keys from IMMICH_API_KEYS and IMMICH_API_KEY.
+
+        Both variables are treated identically: each accepts one key or a
+        comma/newline-separated list. If both are set, their keys are merged
+        (IMMICH_API_KEYS first, then IMMICH_API_KEY) and exact duplicates are
+        dropped, so the account order — and therefore each account's state
+        file — stays stable.
+        """
+        keys: List[str] = []
+        for name in ('IMMICH_API_KEYS', 'IMMICH_API_KEY'):
+            for key in _parse_keys(os.environ.get(name) or ''):
+                if key not in keys:
+                    keys.append(key)
+        return keys
 
     @staticmethod
     def _int_env(name: str, default: int) -> int:
@@ -109,7 +119,7 @@ class Config:
         if not immich['api_keys']:
             raise ValueError(
                 "No Immich API key configured. Set IMMICH_API_KEYS=key1,key2 "
-                "(or IMMICH_API_KEY=key1)."
+                "(IMMICH_API_KEY works the same way)."
             )
         for k in immich['api_keys']:
             if k.startswith('YOUR_') and k.endswith('_HERE'):
