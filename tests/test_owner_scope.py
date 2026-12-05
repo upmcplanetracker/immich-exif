@@ -184,13 +184,6 @@ class OwnerScopeTests(unittest.TestCase):
         self.assertIsNone(self.state.get_last_sync_time())
         self.assertEqual(self.state.get_owner_id(), ME)
 
-    def test_checksum_repair_never_sees_partner_assets(self):
-        self._write_state(["mine-1", "theirs-1"])
-        engine = self._engine(_FakeClient(self.assets))
-        engine._checksum_conn = lambda: None  # stop right after the scope check
-        engine.repair_checksums()
-        self.assertEqual(self.state.get_asset_ids(), {"mine-1"})
-
 
 class AlbumMapOwnerFilterTests(unittest.TestCase):
     def setUp(self):

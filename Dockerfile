@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Base image for both stages. Every runtime dependency (requests, PyExifTool,
-# python-dotenv, psycopg[binary]) supports this version on amd64 and arm64.
+# python-dotenv) supports this version on amd64 and arm64.
 ARG PYTHON_IMAGE=python:3.15-slim
 
 # -----------------------------------------------------------------------------
@@ -87,7 +87,7 @@ WORKDIR /app
 # missing for the target platform (e.g. arm64).
 COPY requirements.txt .
 RUN pip install -r requirements.txt \
- && python -c "import exiftool, dotenv, requests, psycopg; assert psycopg.pq.__impl__ == 'binary', psycopg.pq.__impl__"
+ && python -c "import exiftool, dotenv, requests"
 
 COPY src/ ./src/
 

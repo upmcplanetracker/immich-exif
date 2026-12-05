@@ -44,20 +44,8 @@ services:
       # "1" also needs the face.read permission on every API key. Names added
       # by other tools are kept; face regions (boxes) are never written.
       ENCODE_FACES: "0"
-      # One-time fix for Immich checksum mismatches left by earlier versions.
-      # Runs once per account at container start. Set back to "0" when the
-      # run summary shows "Checksum repair (startup): N now match, 0 not fixed".
-      CHECKSUM_REPAIR: "0"
-
-      # Immich's database. Required: every EXIF write changes the file, and
-      # immich-exif updates Immich's stored checksum to match. Without these,
-      # Immich reports checksum mismatches. Use the same values as
-      # immich-server.
-      DB_USERNAME: ${DB_USERNAME:-postgres}
-      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
-      DB_HOSTNAME: "immich-postgres" # change as needed
-      DB_DATABASE_NAME: "immich" # change as needed
-      DB_PORT: "5432"
+      # Immich's database is not used: immich-exif never changes Immich's
+      # stored checksums (see README, "Why Immich's checksum is left alone").
 
     volumes:
       - ${HOME}/immich-exif/logs:/app/logs:rw   # must mount if you have LOG_TO_FILE: "1"
@@ -66,8 +54,8 @@ services:
       - ${HOME}/Pictures:/usr/src/app/upload:rw
       - /mnt/other-external-libs:/usr/src/app/external/other-external-libs:rw
 
-    # Must share a network with immich-server and immich-postgres so the
-    # hostnames above resolve. Not needed if you paste this service into
+    # Must share a network with immich-server so the hostname in IMMICH_URL
+    # resolves. Not needed if you paste this service into
     # Immich's own compose file (then delete both `networks:` blocks).
     networks:
       - immich

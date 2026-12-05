@@ -16,11 +16,11 @@ Forked from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) and su
 - [Volume Setup](#volume-setup)
 - [First Run](#first-run)
 - [Configuration — Core Variables](#configuration--core-variables)
-- [Configuration — Database Variables](#config-db)
 - [Multi-User Sync](#multi-user-sync)
 - [Face Data](#face-data)
 - [Safety](#safety--dry-run)
-- [Checksum Repair](#checksums)
+- [Why Immich's checksum is left alone](#checksums)
+- [Working with description tools](#description-tools)
 - [Verifying a File After a Run](#verifying-a-file-after-a-run)
 - [Troubleshooting](#troubleshooting)
 - [Building the Image](#building-the-image)
@@ -30,7 +30,7 @@ Forked from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) and su
 
 Immich stores metadata — album memberships, ratings, descriptions, GPS — in its database, not in the files themselves. When you add a photo to an album in Immich, the `.jpg` on disk is unchanged, so external tools (Lightroom, digiKam, PhotoPrism, plain `exiftool`) see none of it. This service bridges that gap: it reads from the Immich API and writes to the files via ExifTool.
 
-**File hashes after a write.** Modifying embedded EXIF/IPTC/XMP tags changes the file's bytes and therefore its SHA-1 checksum. Immich tracks assets by asset ID and file path rather than checksum, so in-place metadata updates do _not_ cause assets to be lost or duplicated — Immich uses SHA-1 primarily for duplicate detection on initial upload. The stored checksum would go stale, though, and Immich would flag the asset as a checksum mismatch. `immich-exif` prevents that by updating Immich's stored checksum right after each write, and can fix mismatches left by older versions. See [Checksum Repair](#checksums).
+**File hashes after a write.** Writing tags into a file changes its bytes and therefore its SHA-1 checksum. `immich-exif` deliberately leaves the checksum Immich stored at upload as it is, because Immich's mobile app uses it to recognise photos that are already backed up. Changing it makes phones upload the same photos again as new assets. The trade-off is that Immich's nightly integrity check reports these files as checksum mismatches, so turn that check off. See [Why Immich's checksum is left alone](#checksums) before your first run.
 
 ## Data Sources
 
@@ -51,9 +51,9 @@ This project does **not** modify assets through the Immich API.
 
 Provides direct read/write access to the original media files on disk — both Immich-managed uploads and External Libraries. ExifTool writes metadata in place. The container must have **read/write access** to every volume containing assets you want updated. The container runs as an unprivileged user (UID/GID `1000` by default), so that user must be able to write to those files — see [Volume Setup](#volume-setup).
 
-### Postgres Database
+### Immich's database — not used
 
-After each EXIF write that changes a file, the new SHA-1 checksum is computed from the modified file and written to Immich's asset table (`asset`, or `assets` on Immich versions before July 2025) via `psycopg` (Postgres v3 driver). Any matching checksum-mismatch entry in Immich's integrity report is cleared at the same time. This is the only thing `immich-exif` writes to the database. See [Database Variables](#config-db) and [Checksum Repair](#checksums).
+`immich-exif` does not connect to Immich's database and never changes Immich's stored checksums. See [Why Immich's checksum is left alone](#checksums).
 
 ## Features
 
@@ -70,8 +70,7 @@ After each EXIF write that changes a file, the new SHA-1 checksum is computed fr
 | Dry-run and backup modes | Safe first runs |
 | Atomic state writes | Corrupt state is quarantined, not discarded |
 | Graceful shutdown | Clean SIGTERM/SIGINT handling via `tini` |
-| Checksums kept in sync | Updates Immich's stored checksum after each file write |
-| One-time checksum repair | `CHECKSUM_REPAIR=1` fixes mismatches left by older versions |
+| Phone-backup safe | Never changes Immich's stored checksum, so phones don't re-upload edited photos |
 | Optional face names | Writes recognised people to `XMP:PersonInImage` when `ENCODE_FACES=1` |
 | Non-destructive face names | Never removes names added by other tools; a failed face lookup never erases names |
 | Multi-arch image | Published for `linux/amd64` and `linux/arm64` |
@@ -82,10 +81,9 @@ After each EXIF write that changes a file, the new SHA-1 checksum is computed fr
 
 - A running Immich instance with one or more API keys from **User Settings → API Keys**. You likely only need `asset.read`, `album.read` and `user.read` permissions, plus `face.read` if you enable `ENCODE_FACES`. `user.read` is required: it identifies which Immich user owns the key, so each key only writes that user's own files (and the logs show the account's name). An account whose key lacks it is skipped with an error. Open an issue if you discover otherwise.
 - The Immich upload directory and any External Library directories bind-mounted into the container with read/write access.
-- Network access from the container to `immich-server` (API) and `immich-postgres` (checksum repair) — normally by sharing Immich's container network.
+- Network access from the container to `immich-server` (API) — normally by sharing Immich's container network.
 - ExifTool ≥ 12.57 (tested through 13.68 — the provided Dockerfile downloads the newest release at build time).
 - Python 3.10 or newer when running outside Docker (the image uses Python 3.15).
-- `psycopg[binary]` ≥ 3.3 — included in `requirements.txt`; required for checksum updates.
 
 ## Quick Start
 
@@ -147,7 +145,7 @@ services:
       - ./state:/app/state:rw
       - ./logs:/app/logs:rw
     networks:
-      - immich                   # reach immich-server and immich-postgres
+      - immich                   # reach immich-server
     read_only: true              # optional hardening
     tmpfs:
       - /tmp
@@ -182,11 +180,6 @@ Volume=/mnt/external_pictures:/usr/src/app/external/external_pictures:rw
 Volume=/mnt/external_videos:/usr/src/app/external/external_videos:rw
 Volume=%h/immich-exif/state:/app/state:rw
 Volume=%h/immich-exif/logs:/app/logs:rw
-# Immich's database, for checksum updates (same values as immich-server)
-Environment=DB_HOSTNAME=immich-postgres
-Environment=DB_USERNAME=postgres
-Environment=DB_DATABASE_NAME=immich
-Secret=immich-db-password,type=env,target=DB_PASSWORD
 ```
 
 **Never** mount multiple different host volumes to the same container target path. Give each volume its own non-overlapping path.
@@ -218,7 +211,7 @@ docker compose up -d
 docker compose logs -f immich-exif
 ```
 
-Review the `[DRY RUN]` entries in the logs. No media files, sync state, or database rows are changed in dry-run mode. When the log looks right:
+Review the `[DRY RUN]` entries in the logs. No media files or sync state are changed in dry-run mode. When the log looks right:
 
 ```bash
 # .env or compose environment
@@ -246,54 +239,15 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `LOG_FILE` | No | `/app/logs/exif-writer.log` | Log file path. Logs grow indefinitely — delete as needed. |
 | `LOG_TO_FILE` | No | `1` | If `1`, writes logs to `LOG_FILE` and the console. If `0`, console only; no log directory required. |
 | `STATE_FILE` | No | `/app/state/sync_state.json` | Base path for sync state. Additional accounts write to `<name>.account-2.json`, `.account-3.json`, etc. |
-| `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files, state, and database are all left untouched. |
+| `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files and state are left untouched. |
 | `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, ExifTool saves a `<file>_original` sibling before each edit. Set `0` only after you trust the tool. |
 | `ENCODE_FACES` | No | `0` | If `1`, fetches faces from Immich and writes the names of recognised people to `XMP:PersonInImage`. Face boxes are not written. The API key needs the `face.read` permission. See [Face Data](#face-data). |
-| `CHECKSUM_REPAIR` | No | `0` | If `1`, fixes Immich checksum mismatches left by older versions, once per account at container start. Set back to `0` afterwards. See [Checksum Repair](#checksums). |
+| ~~`CHECKSUM_REPAIR`~~ | — | — | Removed. If still set to `1`, a warning is logged and it is ignored. See [Why Immich's checksum is left alone](#checksums). |
+| ~~`DB_*`~~ | — | — | Removed (`DB_USERNAME`, `DB_PASSWORD`, `DB_HOSTNAME`, `DB_DATABASE_NAME`, `DB_PORT`). A leftover `DB_PASSWORD` logs a reminder that they can be deleted. |
 
 † At least one key is required, in `IMMICH_API_KEYS`, `IMMICH_API_KEY`, or both. The two names are interchangeable: if both are set, their keys are combined (`IMMICH_API_KEYS` first) and duplicates are ignored.
 
-<a id="config-db"></a>
-
-## Configuration — Database Variables
-
-After writing EXIF data to a file, `immich-exif` recomputes the file's SHA-1 and updates the checksum column in Immich's Postgres database directly. This prevents the checksum mismatches Immich would otherwise report.
-
-These variables mirror the ones already declared in `immich-server`'s own Quadlet unit or `docker-compose.yml` — no new secrets to manage. One connection is opened per account per sync run and reused. If the database can't be used (`DB_PASSWORD` missing, `psycopg` not installed, `immich-postgres` unreachable), the reason is logged once, checksum updates are skipped for that run, and EXIF writes carry on. The run summary counts them as `Checksums not updated after writes`.
-
-**Podman Quadlet — reuse immich-server's existing stanzas**
-
-```ini
-Environment=DB_USERNAME=postgres
-Secret=immich-db-password,type=env,target=DB_PASSWORD
-Environment=DB_DATABASE_NAME=immich
-Environment=DB_HOSTNAME=immich-postgres
-# DB_PORT defaults to 5432 — only set if yours differs
-```
-
-**Docker Compose — keep secrets out of the compose file**
-
-```yaml
-environment:
-  # Either name works; pass both so whichever one is in .env reaches the container.
-  IMMICH_API_KEYS: ${IMMICH_API_KEYS:-}
-  IMMICH_API_KEY: ${IMMICH_API_KEY:-}
-  DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
-```
-
-Put the real values in a `.env` file next to `compose.yml` (see `.env.example`) and restrict it with `chmod 600 .env`. Never commit it.
-
-| Variable | Required | Default | Description |
-|---|---|---|---|
-| `DB_USERNAME` | No | `postgres` | Postgres username. Same value as `immich-server`'s `DB_USERNAME`. |
-| `DB_PASSWORD` | **Yes \*** | — | Postgres password. Use the same `Secret=` stanza as `immich-server` so there is one source of truth. If absent, checksum updates are skipped and the reason is logged once. |
-| `DB_HOSTNAME` | No | `immich-postgres` | Postgres host. Same value as `immich-server`'s `DB_HOSTNAME`. The container must be on the same container network as `immich-postgres`. |
-| `DB_DATABASE_NAME` | No | `immich` | Postgres database name. Same value as `immich-server`'s `DB_DATABASE_NAME`. |
-| `DB_PORT` | No | `5432` | Postgres port. `immich-server` does not set this explicitly (it relies on the libpq default); only add it if your setup uses a non-standard port. |
-
-\* Required for checksum updates. EXIF writes proceed regardless, but Immich will then report checksum mismatches.
-
-**Network access.** The `immich-exif` container must be able to reach both `immich-server` and `immich-postgres` over the container network. In a Quadlet setup, add `Network=immich.network` (or whatever your shared network is named) to the `[Container]` section — the same network `immich-server` and `immich-postgres` share. In compose, join Immich's network as shown in [Volume Setup](#volume-setup).
+**Network access.** The `immich-exif` container must be able to reach `immich-server`. In a Quadlet setup, add `Network=immich.network` (or whatever your shared network is named) to the `[Container]` section. In compose, join Immich's network as shown in [Volume Setup](#volume-setup).
 
 ## Multi-User Sync
 
@@ -357,7 +311,7 @@ Then restart the container. A full scan makes one API call per asset (two with `
 
 ## Safety — Dry Run
 
-Set `EXIF_DRY_RUN=1` and every intended ExifTool command is logged at `INFO` with a `[DRY RUN]` prefix. Media files are not modified, asset metadata is not committed to the sync cache, the sync timestamp is not advanced, the state file is not saved, and **no database rows are updated**. You can inspect the output, disable dry-run, and re-run without losing any work.
+Set `EXIF_DRY_RUN=1` and every intended ExifTool command is logged at `INFO` with a `[DRY RUN]` prefix. Media files are not modified, asset metadata is not committed to the sync cache, the sync timestamp is not advanced, and the state file is not saved. You can inspect the output, disable dry-run, and re-run without losing any work.
 
 ## Safety — Backups
 
@@ -406,54 +360,44 @@ If something fails with "Read-only file system", remove `read_only: true` and op
 
 <a id="checksums"></a>
 
-## Checksum Repair
+## Why Immich's checksum is left alone
 
-### After every write
+When a photo is uploaded, Immich stores the SHA-1 checksum of the file. The Immich mobile app compares each photo on the phone against those stored checksums to decide what is already backed up.
 
-When an EXIF write changes a file's bytes, `immich-exif` hashes the file (SHA-1, as Immich does) and updates that asset's checksum in Immich's database. This includes a write that only partly succeeded, since the file still changed. It also:
+Writing metadata into a file changes its checksum. Earlier versions of `immich-exif` then updated Immich's stored checksum to match, so Immich would not report a mismatch. That broke phone backups: the phone's copy no longer matched, so the app treated the photo as never backed up and **uploaded it again as a new asset**. Every sync that edited more of a phone's photos produced another batch of duplicates (tens of thousands on one library).
 
-- **only touches content-hashed assets.** External-library assets whose Immich checksum is path-based are left alone.
-- **skips matching checksums.** A checksum that already matches is not rewritten, so the asset is not marked as changed for Immich's mobile sync.
-- **clears the matching report entry.** Any `checksum_mismatch` entry for the asset in Immich's integrity report is removed in the same transaction.
+This version writes the file and leaves Immich's stored checksum as it was at upload. The phone's copy keeps matching, and nothing is re-uploaded.
 
-The run summary reports the results:
+### Turn off Immich's checksum check
 
-```text
-Checksum repair (startup): not run
-Checksums updated after writes: 12
-Checksums not updated after writes: 0
-Checksums left unchanged (duplicate files): 0
-```
+Immich's integrity checks include a nightly **Checksum files** job (on by default, 3 AM). It re-hashes files and lists any whose bytes no longer match the stored checksum, which will be every file `immich-exif` has written. Nothing happens to those photos automatically, but on Immich's integrity report page, **deleting a checksum-mismatch entry moves that photo to the trash, and "delete all" trashes every listed photo**.
 
-In dry-run mode the intended change is logged and nothing in the database is touched.
+Turn the check off under **Administration → Settings → Integrity checks → Checksum files**. That keeps the list empty, so there is nothing to delete by accident, and avoids thousands of `File failed checksum` warnings each night. Immich then no longer detects corrupted files by checksum, so keep backups of your library.
 
-### Fixing existing mismatches
+If you leave it on, never use delete on checksum-mismatch entries for files `immich-exif` has written.
 
-Versions before this feature, or runs without the DB variables, leave stale checksums behind. To fix them:
+### Upgrading from a version that updated checksums
 
-1. Set `CHECKSUM_REPAIR=1` and restart the container.
-2. On the first cycle, before each account's sync, `immich-exif` reads Immich's checksum-mismatch report, re-hashes those files and updates their checksums. Older Immich versions without an integrity report get every asset in the state file re-hashed instead.
-3. Check the run summary for each account:
-   ```text
-   Checksum repair (startup): 1834 now match, 0 not fixed, 0 duplicate files
-   ```
-4. Set `CHECKSUM_REPAIR=0`. New writes keep checksums current by themselves.
+Photos written by earlier versions have stored checksums that match the edited file, not the phone's copy. If a phone still has those photos and backs them up, they are uploaded again as duplicates (Immich's duplicate check is by checksum, so the edited and original versions both get in).
 
-Only assets in that account's state file — ones `immich-exif` has handled — are repaired. A file changed or damaged by something else is never given a fresh checksum that would hide the problem. Restarting with `CHECKSUM_REPAIR=1` still set is harmless, but rereads the report every time.
+- Stop phone backups for the affected account until this is sorted out.
+- Deduplicate in Immich (**Utilities → Review duplicates**; run the **Duplicate Detection** job first if the list is empty). **Keep the copy the phone uploaded**: its stored checksum matches the phone, so it won't be uploaded again. The older copy's stored checksum never will. Check which albums, favorites, descriptions and people your Immich version carries over when resolving duplicates before deleting in bulk.
+- The next `immich-exif` run writes the metadata into the copies you kept, without touching their stored checksums.
+- Remove `CHECKSUM_REPAIR` and the `DB_*` settings from your configuration.
 
-Assets reported as `not fixed` are usually ones whose file is missing (check your volume mounts).
+<a id="description-tools"></a>
 
-### Duplicate files
+## Working with description tools
 
-Immich allows each checksum only once per user. Sometimes two of a user's assets are copies of the same photo (often named `IMG_1234.jpg` and `IMG_1234+1.jpg`) that differed only in metadata. After `immich-exif` writes the same metadata into both, they can become byte-identical. The checksum update for the second copy is then refused, and that asset keeps its old checksum. The files themselves are fine.
+Tools that generate descriptions (for example [immich-analyze](https://github.com/upmcplanetracker/immich-analyze)) write through Immich's API, and Immich keeps the description in its database (and in its own XMP sidecar, if sidecar writing is enabled). `immich-exif` only ever copies from Immich to the file, so the two never write to the same place:
 
-These assets are counted as `duplicate files`, not as failures. They are listed only at `LOG_LEVEL=DEBUG`, and one warning per run gives the total:
+1. A photo is uploaded. Immich generates thumbnails, faces and so on.
+2. Whichever runs first:
+   - `immich-exif` writes albums, favorite, GPS, date (and names) into the file, with no description yet.
+   - The description tool writes a description into Immich. That marks the asset as updated.
+3. On its next cycle, `immich-exif` sees the updated asset, compares it with what it wrote last time, and writes only the description (or only what else changed).
 
-```text
-WARNING - Checksum repair: 183 assets are byte-identical duplicates of another asset owned by the same user, ...
-```
-
-To clear them, remove the extra copies in Immich under **Utilities → Review duplicates**. Run the **Duplicate Detection** job first if that list is empty.
+A photo may be written twice; that is expected and harmless. Nothing flows from the file back into Immich unless you run Immich's **Refresh metadata** job, which would read back the same values.
 
 ## Verifying a File After a Run
 
@@ -503,7 +447,7 @@ The container user cannot write to the file. Check, in order:
 
 You enabled `read_only: true` and something wrote outside the mounted folders. Mount that path, or remove `read_only: true`. `/app/logs` and `/app/state` must always be mounted writable.
 
-### Cannot reach immich-server or immich-postgres
+### Cannot reach immich-server
 
 Hostnames such as `immich-server` only resolve when `immich-exif` is on the same container network. Join Immich's network (see [Volume Setup](#volume-setup)) and confirm its name with `docker network ls` or `podman network ls`.
 
@@ -523,9 +467,13 @@ Videos are tagged with `XMP:Subject`. Some tools only read `QuickTime:Keywords`.
 
 Keywords were removed because they matched both the on-disk state and the previous album list in the state file. If a user-added keyword happens to match an album name you've since removed in Immich, it will be removed — that is the inherent trade-off of surgical diffing. For "add only, never remove" behaviour, remove the `to_remove` block from `_keyword_params` in `exif_writer.py`.
 
-### Checksum mismatches still appear after a write
+### Immich reports checksum mismatches
 
-Look near the top of the log for the reason checksum updates were skipped: `DB_PASSWORD is not set`, `psycopg (v3) is not installed`, or `Cannot connect to the Immich database`. Check that the DB variables match `immich-server` and that the container shares a network with `immich-postgres`. Per-asset problems appear as `update_immich_checksum` lines — a `WARNING` means the row wasn't found or another asset already has that checksum; an `ERROR` means the database update failed. For mismatches from earlier runs, use [`CHECKSUM_REPAIR=1`](#checksums).
+Expected: every file `immich-exif` writes no longer matches the checksum Immich stored at upload, and that is what keeps phone backups from uploading it again. Turn off Immich's **Checksum files** integrity check, and never delete checksum-mismatch entries for these files: that trashes the photos. See [Why Immich's checksum is left alone](#checksums).
+
+### Phones upload photos Immich already has
+
+Usually photos written by an older `immich-exif` that updated Immich's checksums. See [Upgrading from a version that updated checksums](#checksums).
 
 ### Immich logs `TypeError: Cannot read properties of undefined (reading 'length')` in `hasTaggedFaces`
 
@@ -536,7 +484,7 @@ exiftool -r -q -if 'defined $RegionAppliedToDimensionsW and not defined $RegionA
   -p '$Directory/$FileName' /path/to/library
 ```
 
-Removing the empty block (`exiftool -XMP-mwg-rs:RegionInfo= file.jpg`) fixes the crash, but changes the file's checksum. Run [`CHECKSUM_REPAIR=1`](#checksums) afterwards, or open an issue if many files are affected.
+Removing the empty block (`exiftool -XMP-mwg-rs:RegionInfo= file.jpg`) fixes the crash. Leave Immich's stored checksum as it is (see [Why Immich's checksum is left alone](#checksums)).
 
 ### Face names missing from photos
 
@@ -587,8 +535,6 @@ To confirm what's in a built image:
 ```bash
 docker run --rm <your-image> exiftool -ver
 ```
-
-The build also fails early if `psycopg`'s precompiled `binary` build is unavailable for the target platform, instead of failing at runtime.
 
 ### Publishing (GitHub Actions)
 
