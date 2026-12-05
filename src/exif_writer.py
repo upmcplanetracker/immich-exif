@@ -339,9 +339,15 @@ class ExifWriter:
                 return False
 
             if self._keep_backups:
+                # Like ExifTool, keep the first backup: it is the file as it
+                # was before immich-exif ever wrote to it (see README,
+                # "Stopping immich-exif").
                 backup_path = file_path + '_original'
-                shutil.copy2(file_path, backup_path)
-                logger.info("Original file backup created: %s", backup_path)
+                if os.path.exists(backup_path):
+                    logger.debug("Keeping existing backup: %s", backup_path)
+                else:
+                    shutil.copy2(file_path, backup_path)
+                    logger.info("Original file backup created: %s", backup_path)
 
             os.replace(temp_path, file_path)
             temp_path = None
