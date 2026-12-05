@@ -4,6 +4,9 @@ Writes metadata from your [Immich](https://immich.app) library — albums, favor
 
 Forked from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) and substantially rewritten. The original dev has reappeared — please [support his work](https://github.com/jmathai).
 
+> [!WARNING]
+> **Turn off Immich's "Checksum files" integrity check before your first run** (Administration → Settings → Integrity checks). Every file `immich-exif` writes stops matching the checksum Immich stored at upload, so that check lists them all as mismatches, and **deleting an entry from that list moves the photo to the trash** ("delete all" trashes every listed photo). Leave it off for as long as you use `immich-exif`. See [Why Immich's checksum is left alone](#checksums), and [Stopping immich-exif](#stopping) for how to turn it back on later.
+
 **AI Disclosure.** I am not a real programmer. I vibe-coded the crap out of this to fix bugs, add multi-account support, rework logging, and add env-var configuration. I've run it extensively on my own setup, but **take a backup before you run this** — just in case.
 
 ## Table of Contents
@@ -21,6 +24,7 @@ Forked from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) and su
 - [Safety](#safety--dry-run)
 - [Why Immich's checksum is left alone](#checksums)
 - [Working with description tools](#description-tools)
+- [Stopping immich-exif](#stopping)
 - [Verifying a File After a Run](#verifying-a-file-after-a-run)
 - [Troubleshooting](#troubleshooting)
 - [Building the Image](#building-the-image)
@@ -202,7 +206,9 @@ PATH_MAPPINGS=/usr/src/app/upload=/mnt/upload,/usr/src/app/external/photos=/mnt/
 
 ## First Run
 
-Always start with `EXIF_DRY_RUN=1`:
+**Before anything else, turn off Immich's Checksum files integrity check** under **Administration → Settings → Integrity checks**. It runs every night by default and would list every file `immich-exif` writes; deleting entries from that list trashes the photos. See [Why Immich's checksum is left alone](#checksums).
+
+Then always start with `EXIF_DRY_RUN=1`:
 
 **Docker**
 
@@ -322,11 +328,17 @@ With the default `EXIF_KEEP_BACKUPS=1`, ExifTool saves a sibling `<original-name
 /photo/2023/IMG_1234.jpg_original  ← byte-for-byte original
 ```
 
+The backup is made once, before the first write, and never replaced by later writes. It is the file exactly as Immich received it, so its bytes still match Immich's stored checksum. That is what lets you undo every write later (see [Stopping immich-exif](#stopping)). Backups take as much space as the photos themselves.
+
+Immich's **Untracked files** integrity check lists these backups, because they are files in the upload folder that Immich doesn't know about. Deleting those entries in Immich deletes the backups. Leave them alone unless you mean to remove the backups.
+
 After confirming things look right, remove backups with:
 
 ```bash
 find /path/to/immich/upload -name '*_original' -delete
 ```
+
+Without backups, the writes can't be undone, and Immich's checksum check can't be turned back on cleanly if you stop using `immich-exif`.
 
 ## Safety — Keyword Handling
 
@@ -398,6 +410,32 @@ Tools that generate descriptions (for example [immich-analyze](https://github.co
 3. On its next cycle, `immich-exif` sees the updated asset, compares it with what it wrote last time, and writes only the description (or only what else changed).
 
 A photo may be written twice; that is expected and harmless. Nothing flows from the file back into Immich unless you run Immich's **Refresh metadata** job, which would read back the same values.
+
+<a id="stopping"></a>
+
+## Stopping immich-exif
+
+Stopping the container leaves every file it wrote edited, so those files keep failing Immich's checksum check. You have two options.
+
+**Keep the metadata in the files.** Leave the **Checksum files** check off. Nothing else needs to change. Don't update Immich's stored checksums to match the edited files: for any photo still on a phone, that makes the phone upload it again (the reason this tool leaves them alone).
+
+**Undo the writes, then turn the check back on.** This needs the `_original` backups (`EXIF_KEEP_BACKUPS=1`, the default, and backups never deleted).
+
+1. Stop `immich-exif` so it doesn't write again.
+2. Put every backup back over its edited file. For each library folder mounted into `immich-exif`, on the host:
+   ```bash
+   exiftool -r -restore_original /path/to/immich/upload
+   ```
+   Each `<file>_original` replaces its edited file and the backup is removed. Files without a backup are not changed.
+3. In Immich, turn **Checksum files** back on and run it once by hand (**Administration → Jobs**, or wait for 3 AM). It checks up to an hour's worth of files per run and continues the next night, so a large library takes several nights.
+4. Check the integrity report. Ideally it is empty. Anything still listed is one of these:
+   - A file with no backup (written with `EXIF_KEEP_BACKUPS=0`, or backup deleted). It keeps the metadata and stays a mismatch.
+   - A file written by a version before 1.1.4, which changed Immich's stored checksum to match the edited file. After the restore, the stored checksum no longer matches. If a phone uploaded the same photo again, that newer copy matches the phone; consider keeping that one (see [Upgrading from a version that updated checksums](#checksums)).
+   - A file that really is damaged. Restore it from your own backups.
+
+   Deleting an entry from the report trashes the photo, so only delete ones you mean to remove.
+
+Immich keeps all the metadata in its own database either way. Restoring the files only removes the copy that `immich-exif` wrote into them.
 
 ## Verifying a File After a Run
 
