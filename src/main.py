@@ -5,6 +5,7 @@ import threading
 import time
 import traceback
 from datetime import datetime, timedelta
+from typing import List, Mapping
 
 from .config import Config
 from .exif_writer import ExifWriter
@@ -52,6 +53,36 @@ def setup_logging(config: Config) -> logging.Logger:
     return logging.getLogger(__name__)
 
 
+# Settings that older versions read and this one ignores, with the reason.
+_REMOVED_SETTINGS = {
+    "CHECKSUM_REPAIR": (
+        "CHECKSUM_REPAIR is no longer supported and is ignored. It set Immich's "
+        "stored checksums to the edited files, which makes phone apps think "
+        "those photos were never backed up and upload them again."
+    ),
+    "DB_PASSWORD": (
+        "DB_* settings are no longer used: immich-exif no longer connects to "
+        "Immich's database. You can remove DB_USERNAME, DB_PASSWORD, "
+        "DB_HOSTNAME, DB_DATABASE_NAME and DB_PORT."
+    ),
+}
+
+
+def removed_setting_warnings(environ: Mapping[str, str]) -> List[str]:
+    """Return one warning per removed setting that is still configured.
+
+    CHECKSUM_REPAIR only warns when it is turned on; DB_PASSWORD stands for
+    the whole group of database settings.
+    """
+    warnings: List[str] = []
+    repair = environ.get("CHECKSUM_REPAIR", "").strip().lower()
+    if repair in {"1", "true", "yes", "on"}:
+        warnings.append(_REMOVED_SETTINGS["CHECKSUM_REPAIR"])
+    if environ.get("DB_PASSWORD"):
+        warnings.append(_REMOVED_SETTINGS["DB_PASSWORD"])
+    return warnings
+
+
 def _state_path_for_account(base_path: str, account_number: int) -> str:
     # Preserve the existing state file for account 1.
     if account_number == 1:
@@ -91,18 +122,14 @@ def main():
         logger.info("Sync interval: %ds", config.sync_interval)
         logger.info("Immich accounts configured: %d", len(api_keys))
         logger.info("Base state file: %s", config.state_file)
-        # One-time repair of stale Immich checksums from earlier runs. Runs
-        # in the first cycle only; turn it off again once the report is clean.
-        checksum_repair = os.environ.get("CHECKSUM_REPAIR", "0").strip().lower() in {
-            "1", "true", "yes", "on"
-        }
         logger.info(
-            "Dry run: %s   Keep backups: %s   Encode faces: %s   Checksum repair: %s",
+            "Dry run: %s   Keep backups: %s   Encode faces: %s",
             os.environ.get('EXIF_DRY_RUN', '0'),
             os.environ.get('EXIF_KEEP_BACKUPS', '1'),
             os.environ.get('ENCODE_FACES', '0'),
-            os.environ.get('CHECKSUM_REPAIR', '0'),
         )
+        for message in removed_setting_warnings(os.environ):
+            logger.warning(message)
         logger.info("=" * 60)
 
         exif_writer = ExifWriter()
@@ -175,13 +202,6 @@ def main():
                         # skip the account if the owner still can't be found.
                         owner_id=owner_id,
                     )
-
-                    if checksum_repair and run_number == 1:
-                        logger.info(
-                            "Account %d/%d [%s]: repairing stale Immich checksums",
-                            account_number, len(api_keys), account_name,
-                        )
-                        engine.repair_checksums(stop_event=stop_event)
 
                     account_start = time.time()
                     processed, errors = engine.run_sync(stop_event=stop_event)

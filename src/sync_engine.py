@@ -18,29 +18,6 @@ from .state_manager import StateManager
 
 logger = logging.getLogger(__name__)
 
-# Shown once per run when checksum updates hit byte-identical duplicates.
-_DUPLICATES_HINT = (
-    "%d %s of another asset owned by the same "
-    "user, so Immich's stored checksum was left unchanged (Immich allows "
-    "each checksum only once per user). The files themselves are fine. "
-    "Remove the extra copies in Immich under Utilities -> Review duplicates "
-    "(run the Duplicate Detection job first if the list is empty); the "
-    "warning stops once they are gone. Set LOG_LEVEL=DEBUG to list each asset."
-)
-
-
-def _log_duplicates(count: int, context: str) -> None:
-    """Log one WARNING summarising checksum conflicts with duplicate files."""
-    if count:
-        logger.warning(
-            "%s: " + _DUPLICATES_HINT,
-            context,
-            count,
-            "asset is a byte-identical duplicate"
-            if count == 1
-            else "assets are byte-identical duplicates",
-        )
-
 # Fixed-offset zone names as Immich stores them in exifInfo.timeZone,
 # e.g. "UTC+7", "UTC-5", "UTC+5:30", "UTC+05:30" (also "GMT+…" or a bare
 # "+07:00"). IANA names such as "Asia/Bangkok" are handled separately.
@@ -160,8 +137,7 @@ class SyncEngine:
         Args:
             owner_id: Immich user ID of the account behind ``client``'s API
                 key. If omitted, it is looked up via ``/api/users/me`` on the
-                first sync or checksum repair. Only assets owned by this user
-                are processed.
+                first sync. Only assets owned by this user are processed.
         """
         self.client = client
         self.owner_id: Optional[str] = owner_id
@@ -183,22 +159,6 @@ class SyncEngine:
             key=lambda pair: len(pair[0]),
             reverse=True,
         )
-        # Shared Immich Postgres connection for checksum updates. Opened
-        # lazily on the first write that changes file bytes, reused for the
-        # rest of the run, and closed by close().
-        self._db_conn = None
-        # Set once a connection attempt fails (missing psycopg, missing
-        # DB_PASSWORD, unreachable DB) so the error is logged once per run
-        # instead of once per asset.
-        self._checksum_disabled = False
-        self._checksums_updated = 0
-        self._checksums_failed = 0
-        # Writes whose new checksum already belongs to another asset of the
-        # same owner (byte-identical duplicates). Not counted as failures.
-        self._checksum_duplicates = 0
-        # One-line result of the last repair_checksums() call for the run
-        # summary, or None if no repair has run.
-        self._repair_result: Optional[str] = None
 
     # ----- Account ownership -----
 
@@ -211,8 +171,7 @@ class SyncEngine:
         account must only write files its own user owns.
 
         State written before owner scoping may hold other users' assets;
-        those entries are dropped here so they are neither re-queued nor
-        re-hashed by checksum repair. If the state file records a different
+        those entries are dropped here so they are not re-queued. If the state file records a different
         owner (for example, keys were reordered), its asset cache and sync
         watermark are cleared to force a clean full sync.
 
@@ -289,188 +248,13 @@ class SyncEngine:
         """Return True if ``asset`` belongs to this account's Immich user.
 
         With no owner configured (direct construction in tests) every asset
-        counts as owned; run_sync and repair_checksums always set one.
+        counts as owned; run_sync always sets one.
         """
         return self.owner_id is None or asset.get("ownerId") == self.owner_id
 
-    # ----- Immich checksum maintenance -----
-
     def close(self) -> None:
-        """Close the shared database connection, if one was opened."""
-        if self._db_conn is not None:
-            try:
-                self._db_conn.close()
-            except Exception:
-                logger.debug("Closing checksum DB connection failed", exc_info=True)
-            self._db_conn = None
-
-    def _checksum_conn(self):
-        """Return a live psycopg connection to Immich's DB, or None.
-
-        Reconnects if the previous connection broke (e.g. Postgres restart).
-        On a configuration problem the reason is logged once and checksum
-        updates are disabled for the remainder of this engine's lifetime.
-        """
-        if self._checksum_disabled:
-            return None
-        conn = self._db_conn
-        if conn is not None and not conn.closed and not getattr(conn, "broken", False):
-            return conn
-        self.close()
-
-        try:
-            import psycopg  # type: ignore[import]
-        except ImportError:
-            logger.error(
-                "psycopg (v3) is not installed, so Immich checksums cannot be "
-                "updated after EXIF writes; Immich will report checksum "
-                "mismatches. Install with: pip install 'psycopg[binary]'"
-            )
-            self._checksum_disabled = True
-            return None
-
-        try:
-            dsn = self.exif_writer._build_pg_dsn()
-        except EnvironmentError as exc:
-            logger.error(
-                "%s Immich checksums will not be updated after EXIF writes.", exc
-            )
-            self._checksum_disabled = True
-            return None
-
-        try:
-            self._db_conn = psycopg.connect(dsn, autocommit=True, connect_timeout=10)
-        except Exception as exc:
-            logger.error(
-                "Cannot connect to the Immich database for checksum updates "
-                "(DB_HOSTNAME=%s): %s",
-                os.environ.get("DB_HOSTNAME", "immich-postgres"),
-                exc,
-            )
-            self._checksum_disabled = True
-            return None
-        return self._db_conn
-
-    def _sync_checksum(self, asset_id: str, file_path: str) -> bool:
-        """Point Immich's stored checksum at the file's new contents.
-
-        Called whenever the last write changed the file's bytes, including a
-        partially failed write, since either way the stored checksum is stale.
-        """
-        conn = self._checksum_conn()
-        if conn is None:
-            self._checksums_failed += 1
-            return False
-        if self.exif_writer.update_immich_checksum(file_path, asset_id, db_conn=conn):
-            self._checksums_updated += 1
-            return True
-        if self.exif_writer.last_checksum_duplicate:
-            self._checksum_duplicates += 1
-        else:
-            self._checksums_failed += 1
-        return False
-
-    def repair_checksums(
-        self, stop_event: Optional[threading.Event] = None
-    ) -> Tuple[int, int]:
-        """Fix stale Immich checksums left by earlier EXIF writes.
-
-        Only assets recorded in this account's state file (assets immich-exif
-        has handled) are considered, so a file damaged by something else is
-        never given a fresh checksum. When Immich has an ``integrity_report``
-        table, only assets it flags as ``checksum_mismatch`` are re-hashed;
-        otherwise every asset in the state file is re-hashed (the UPDATE is
-        a no-op for checksums that already match).
-
-        Assets whose new checksum already belongs to another asset of the
-        same owner (byte-identical duplicates) are counted separately and
-        reported once, not per asset.
-
-        Returns:
-            (checksums now matching, assets that could not be fixed, excluding
-            duplicates)
-        """
-        if not self._ensure_owner_scope():
-            logger.error("Checksum repair skipped: account owner unknown")
-            self._repair_result = "skipped (account owner unknown)"
-            return 0, 0
-
-        conn = self._checksum_conn()
-        if conn is None:
-            logger.error("Checksum repair skipped: no database connection")
-            self._repair_result = "skipped (no database connection)"
-            return 0, 0
-
-        state_ids = self.state_manager.get_asset_ids()
-        schema = self.exif_writer._resolve_checksum_schema(conn)
-        if schema is None:
-            logger.error("Checksum repair skipped: Immich asset table not found")
-            self._repair_result = "skipped (Immich asset table not found)"
-            return 0, 0
-
-        if schema.has_integrity_report:
-            with conn.cursor() as cur:
-                cur.execute(
-                    'SELECT DISTINCT "assetId" FROM integrity_report WHERE type = %s',
-                    ("checksum_mismatch",),
-                )
-                flagged = {str(row[0]) for row in cur.fetchall()}
-            candidates = sorted(flagged & state_ids)
-            logger.info(
-                "Checksum repair: %d mismatches reported by Immich, %d belong to "
-                "assets in this account's state file",
-                len(flagged),
-                len(candidates),
-            )
-        else:
-            candidates = sorted(state_ids)
-            logger.info(
-                "Checksum repair: no integrity_report table; re-hashing all %d "
-                "assets in this account's state file",
-                len(candidates),
-            )
-
-        fixed = 0
-        failed = 0
-        duplicates = 0
-        for index, asset_id in enumerate(candidates, start=1):
-            if stop_event is not None and stop_event.is_set():
-                logger.info("Stop requested; checksum repair ended early")
-                break
-            metadata = self.state_manager.get_asset_metadata(asset_id) or {}
-            file_path = self._get_file_path(metadata.get("original_path", ""))
-            if not file_path or not os.path.isfile(file_path):
-                logger.warning(
-                    "Checksum repair: file missing for asset %s (originalPath=%r)",
-                    asset_id,
-                    metadata.get("original_path"),
-                )
-                failed += 1
-                continue
-            conn = self._checksum_conn()
-            if conn is not None and self.exif_writer.update_immich_checksum(
-                file_path, asset_id, db_conn=conn
-            ):
-                fixed += 1
-            elif conn is not None and self.exif_writer.last_checksum_duplicate:
-                duplicates += 1
-            else:
-                failed += 1
-            if index % 500 == 0:
-                logger.info("Checksum repair progress: %d/%d", index, len(candidates))
-
-        logger.info(
-            "Checksum repair complete: %d now match, %d not fixed, "
-            "%d duplicate files",
-            fixed,
-            failed,
-            duplicates,
-        )
-        _log_duplicates(duplicates, "Checksum repair")
-        self._repair_result = (
-            f"{fixed} now match, {failed} not fixed, {duplicates} duplicate files"
-        )
-        return fixed, failed
+        """Release resources held for this account. Nothing to release now
+        that Immich's database is no longer used; kept for callers."""
 
     def run_sync(
         self, stop_event: Optional[threading.Event] = None
@@ -535,10 +319,6 @@ class SyncEngine:
         errors = 0
         checked = 0
         interrupted = False
-        self._checksums_updated = 0
-        self._checksums_failed = 0
-        self._checksum_duplicates = 0
-
         for index, asset_id in enumerate(assets_to_process, start=1):
             if stop_event is not None and stop_event.is_set():
                 interrupted = True
@@ -592,10 +372,6 @@ class SyncEngine:
             "Skipped (mislabeled/unwriteable): %d\n"
             "Skipped (not found / deleted): %d\n"
             "Skipped (owned by another user): %d\n"
-            "Checksum repair (startup): %s\n"
-            "Checksums updated after writes: %d\n"
-            "Checksums not updated after writes: %d\n"
-            "Checksums left unchanged (duplicate files): %d\n"
             "Errors: %d\n"
             "Interrupted: %s\n"
             "Duration: %.1f seconds",
@@ -608,16 +384,10 @@ class SyncEngine:
             skipped_mislabeled,
             skipped_not_found,
             self._other_owner_skipped,
-            self._repair_result or "not run",
-            self._checksums_updated,
-            self._checksums_failed,
-            self._checksum_duplicates,
             errors,
             "Yes" if interrupted else "No",
             duration,
         )
-
-        _log_duplicates(self._checksum_duplicates, "Sync")
 
         if dry_run:
             logger.info("DRY RUN: Persistent state was not changed.")
@@ -758,11 +528,10 @@ class SyncEngine:
             return ProcessResult.SKIPPED_MISLABELED
 
         previous = self.state_manager.get_asset_metadata(asset_id)
+        # Immich's stored checksum is deliberately left as it is: it must keep
+        # matching the file as uploaded, or phone apps stop recognising the
+        # photo as backed up and upload it again as a new asset.
         write_ok = self.exif_writer.write_metadata(file_path, metadata, previous)
-        # Checked before the failure branch: a write whose first pass
-        # succeeded and second pass failed has still changed the file.
-        if self.exif_writer.last_write_modified_file:
-            self._sync_checksum(asset_id, file_path)
         if not write_ok:
             if getattr(self.exif_writer, "last_write_skipped_format", False):
                 if not self.exif_writer.dry_run:
