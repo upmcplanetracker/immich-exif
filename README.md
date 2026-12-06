@@ -495,13 +495,7 @@ This version no longer updates stored checksums, so it doesn't start the loop by
 
 Both routes start with phone backups off and `immich-exif` stopped. Take a backup of Immich's database first. Then remove `CHECKSUM_REPAIR` and any `DB_*` settings from your configuration.
 
-**Option A: keep the copies the phone uploaded.**
-
-1. Deduplicate in Immich (**Utilities → Review duplicates**; run the **Duplicate Detection** job first if the list is empty). In each group, **keep the copy the phone uploaded**: its stored checksum matches the phone, so it won't be uploaded again. Check which albums, favorites, descriptions and people your Immich version carries over when resolving duplicates before deleting in bulk.
-2. Turn phone backup back on. The count should settle at zero.
-3. If you keep running `immich-exif`, it writes the metadata into the copies you kept without touching their stored checksums. Leave **Checksum files** off.
-
-**Option B: keep the edited files and make the phone forget its originals.** I used this route.
+**Option B (recommended): keep the edited files and make the phone forget its originals.** I used this route. It is the only one that ends with the stored checksums matching the files on disk, so it leaves no permanent integrity-check failures and no loop waiting to restart.
 
 1. Delete the extra copies, keeping one per photo. Keep the oldest, because that's the one with your albums, faces and descriptions attached.
 2. With `immich-server` stopped and Postgres running, set each asset's stored checksum to the SHA-1 of its file on disk. Immich allows only one asset per checksum per user, so any two assets whose files are now byte-identical will collide. Delete one of each such pair, through Immich's API or web UI rather than the database. Collisions on hidden `-MP.mp4` motion clips go away when you delete the photo that owns them.
@@ -510,6 +504,12 @@ Both routes start with phone backups off and `immich-exif` stopped. Take a backu
 5. Stop using `immich-exif` on that account. The stored checksums now match the files, so **Checksum files** can be turned back on, as long as nothing edits the files again.
 
 Option B doesn't need the `_original` backups.
+
+**Option A (fallback): keep the copies the phone uploaded.** Use this only if you can't delete the originals from the phone. Every file `immich-exif` has written stays a checksum mismatch for good.
+
+1. Deduplicate in Immich (**Utilities → Review duplicates**; run the **Duplicate Detection** job first if the list is empty). In each group, **keep the copy the phone uploaded**: its stored checksum matches the phone, so it won't be uploaded again. Check which albums, favorites, descriptions and people your Immich version carries over when resolving duplicates before deleting in bulk.
+2. Turn phone backup back on. The count should settle at zero.
+3. If you keep running `immich-exif`, it writes the metadata into the copies you kept without touching their stored checksums. Leave **Checksum files** off.
 
 <a id="description-tools"></a>
 
