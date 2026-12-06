@@ -4,8 +4,19 @@ Writes metadata from your [Immich](https://immich.app) library — albums, favor
 
 Forked from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) and substantially rewritten. The original dev has reappeared — please [support his work](https://github.com/jmathai).
 
-> [!WARNING]
-> **Turn off Immich's "Checksum files" integrity check before your first run** (Administration → Settings → Integrity checks). Every file `immich-exif` writes stops matching the checksum Immich stored at upload, so that check lists them all as mismatches, and **deleting an entry from that list moves the photo to the trash** ("delete all" trashes every listed photo). Leave it off for as long as you use `immich-exif`. See [Why Immich's checksum is left alone](#checksums), and [Stopping immich-exif](#stopping) for how to turn it back on later.
+> [!CAUTION]
+> ## Read this before you install anything
+>
+> **`immich-exif` edits your original photo and video files, and that permanently breaks the way Immich keeps track of them. There is no setting, mode or workaround — in this tool or in Immich — that avoids it.**
+>
+> Immich identifies every file by the SHA-1 checksum of its bytes. It uses that one stored value for two things: the **phone app's backup** (is this photo already on the server?) and the **integrity check** (is the file on disk still intact?). Writing metadata into a file changes its bytes, so its checksum changes. Immich's stored checksum can then match the edited file *or* the original on the phone, never both. For every file this tool touches, you have to live with one of these, for good:
+>
+> 1. **Leave Immich's stored checksum alone** (what this version does). Every edited file fails Immich's **Checksum files** integrity check forever. You must turn that check off, and **deleting entries from its report moves the photos to the trash**. Immich can no longer tell you when a file is actually corrupted.
+> 2. **Update the stored checksum to match the edited file** (what older versions did). The phone app no longer recognises the photo on the phone as backed up and **uploads it again**. The new copy gets edited and its checksum updated too, so the next backup uploads it yet again: an **upload loop** that fills your library with duplicates. On my own library a single photo reached `+13` copies.
+>
+> **If a phone backs up to the Immich account you point this at, you are one checksum "fix" away from that loop.** Running it only on [External Libraries](#upload-vs-external), which phones never upload into, is the lower-risk way to use it. I've stopped running `immich-exif` on my own library because of all this.
+>
+> **Before your first run:** take a full backup of your library and Immich's database, turn off **Administration → Settings → Integrity checks → Checksum files**, and read [The checksum problem](#checksums) all the way through.
 
 **AI Disclosure.** I am not a real programmer. I vibe-coded the crap out of this to fix bugs, add multi-account support, rework logging, and add env-var configuration. I've run it extensively on my own setup, but **take a backup before you run this** — just in case.
 
@@ -22,7 +33,13 @@ Forked from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) and su
 - [Multi-User Sync](#multi-user-sync)
 - [Face Data](#face-data)
 - [Safety](#safety--dry-run)
-- [Why Immich's checksum is left alone](#checksums)
+- [The checksum problem](#checksums)
+  - [What Immich uses the checksum for](#checksum-uses)
+  - [Why there's no good way around it](#no-way-around)
+  - [Upload library vs External Libraries](#upload-vs-external)
+  - [What turning off "Checksum files" does and doesn't do](#checksum-check-off)
+  - [The upload loop](#upload-loop)
+  - [Recovering from the upload loop](#recovering)
 - [Working with description tools](#description-tools)
 - [Stopping immich-exif](#stopping)
 - [Verifying a File After a Run](#verifying-a-file-after-a-run)
@@ -34,7 +51,9 @@ Forked from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) and su
 
 Immich stores metadata — album memberships, ratings, descriptions, GPS — in its database, not in the files themselves. When you add a photo to an album in Immich, the `.jpg` on disk is unchanged, so external tools (Lightroom, digiKam, PhotoPrism, plain `exiftool`) see none of it. This service bridges that gap: it reads from the Immich API and writes to the files via ExifTool.
 
-**File hashes after a write.** Writing tags into a file changes its bytes and therefore its SHA-1 checksum. `immich-exif` deliberately leaves the checksum Immich stored at upload as it is, because Immich's mobile app uses it to recognise photos that are already backed up. Changing it makes phones upload the same photos again as new assets. The trade-off is that Immich's nightly integrity check reports these files as checksum mismatches, so turn that check off. See [Why Immich's checksum is left alone](#checksums) before your first run.
+**The cost.** Writing tags into a file changes its bytes and therefore its SHA-1 checksum, and Immich depends on that checksum for phone backups and integrity checks. That cost can't be engineered away. See [The checksum problem](#checksums) before your first run.
+
+**If you only want metadata to travel with your files,** consider whether Immich's own XMP sidecar files are enough for you. They sit next to the originals and leave the originals untouched, though they don't carry everything this tool writes (album names, for example).
 
 ## Data Sources
 
@@ -57,7 +76,7 @@ Provides direct read/write access to the original media files on disk — both I
 
 ### Immich's database — not used
 
-`immich-exif` does not connect to Immich's database and never changes Immich's stored checksums. See [Why Immich's checksum is left alone](#checksums).
+`immich-exif` does not connect to Immich's database and never changes Immich's stored checksums. See [The checksum problem](#checksums).
 
 ## Features
 
@@ -74,7 +93,7 @@ Provides direct read/write access to the original media files on disk — both I
 | Dry-run and backup modes | Safe first runs |
 | Atomic state writes | Corrupt state is quarantined, not discarded |
 | Graceful shutdown | Clean SIGTERM/SIGINT handling via `tini` |
-| Phone-backup safe | Never changes Immich's stored checksum, so phones don't re-upload edited photos |
+| Leaves Immich's checksums alone | Never changes Immich's stored checksum, so phones don't re-upload edited photos (but see [The checksum problem](#checksums)) |
 | Optional face names | Writes recognised people to `XMP:PersonInImage` when `ENCODE_FACES=1` |
 | Non-destructive face names | Never removes names added by other tools; a failed face lookup never erases names |
 | Multi-arch image | Published for `linux/amd64` and `linux/arm64` |
@@ -206,7 +225,12 @@ PATH_MAPPINGS=/usr/src/app/upload=/mnt/upload,/usr/src/app/external/photos=/mnt/
 
 ## First Run
 
-**Before anything else, turn off Immich's Checksum files integrity check** under **Administration → Settings → Integrity checks**. It runs every night by default and would list every file `immich-exif` writes; deleting entries from that list trashes the photos. See [Why Immich's checksum is left alone](#checksums).
+**Before anything else:**
+
+1. Read [The checksum problem](#checksums).
+2. Back up your library and Immich's database.
+3. Turn off Immich's **Checksum files** integrity check under **Administration → Settings → Integrity checks**. It runs every night by default and would list every file `immich-exif` writes; deleting entries from that list trashes the photos.
+4. Decide which libraries to mount. Mounting only [External Libraries](#upload-vs-external) keeps the tool away from the files phones back up.
 
 Then always start with `EXIF_DRY_RUN=1`:
 
@@ -248,7 +272,7 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files and state are left untouched. |
 | `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, ExifTool saves a `<file>_original` sibling before each edit. Set `0` only after you trust the tool. |
 | `ENCODE_FACES` | No | `0` | If `1`, fetches faces from Immich and writes the names of recognised people to `XMP:PersonInImage`. Face boxes are not written. The API key needs the `face.read` permission. See [Face Data](#face-data). |
-| ~~`CHECKSUM_REPAIR`~~ | — | — | Removed. If still set to `1`, a warning is logged and it is ignored. See [Why Immich's checksum is left alone](#checksums). |
+| ~~`CHECKSUM_REPAIR`~~ | — | — | Removed. If still set to `1`, a warning is logged and it is ignored. See [The checksum problem](#checksums). |
 | ~~`DB_*`~~ | — | — | Removed (`DB_USERNAME`, `DB_PASSWORD`, `DB_HOSTNAME`, `DB_DATABASE_NAME`, `DB_PORT`). A leftover `DB_PASSWORD` logs a reminder that they can be deleted. |
 
 † At least one key is required, in `IMMICH_API_KEYS`, `IMMICH_API_KEY`, or both. The two names are interchangeable: if both are set, their keys are combined (`IMMICH_API_KEYS` first) and duplicates are ignored.
@@ -372,30 +396,120 @@ If something fails with "Read-only file system", remove `read_only: true` and op
 
 <a id="checksums"></a>
 
-## Why Immich's checksum is left alone
+## The checksum problem
 
-When a photo is uploaded, Immich stores the SHA-1 checksum of the file. The Immich mobile app compares each photo on the phone against those stored checksums to decide what is already backed up.
+This is the single most important thing to understand about `immich-exif`. Nothing in this section is a bug that a future version will fix. It follows from how Immich is built.
 
-Writing metadata into a file changes its checksum. Earlier versions of `immich-exif` then updated Immich's stored checksum to match, so Immich would not report a mismatch. That broke phone backups: the phone's copy no longer matched, so the app treated the photo as never backed up and **uploaded it again as a new asset**. Every sync that edited more of a phone's photos produced another batch of duplicates (tens of thousands on one library).
+<a id="checksum-uses"></a>
 
-This version writes the file and leaves Immich's stored checksum as it was at upload. The phone's copy keeps matching, and nothing is re-uploaded.
+### What Immich uses the checksum for
 
-### Turn off Immich's checksum check
+When a file arrives, Immich stores the SHA-1 checksum of its bytes and treats that value as the file's identity from then on:
 
-Immich's integrity checks include a nightly **Checksum files** job (on by default, 3 AM). It re-hashes files and lists any whose bytes no longer match the stored checksum, which will be every file `immich-exif` has written. Nothing happens to those photos automatically, but on Immich's integrity report page, **deleting a checksum-mismatch entry moves that photo to the trash, and "delete all" trashes every listed photo**.
+- **Phone backup.** The Immich mobile app hashes each photo on the phone and checks the hash against the checksums the server has stored for that user. A photo whose hash the server doesn't know is uploaded. The server also refuses a second upload of a checksum the user already has. That check is the *only* way Immich knows a photo on the phone is already backed up. It doesn't go by file name, date, or what the photo looks like.
+- **Integrity.** Immich's nightly **Checksum files** job re-hashes files on disk and reports any whose bytes no longer match the stored checksum, because to Immich that means the file was damaged.
 
-Turn the check off under **Administration → Settings → Integrity checks → Checksum files**. That keeps the list empty, so there is nothing to delete by accident, and avoids thousands of `File failed checksum` warnings each night. Immich then no longer detects corrupted files by checksum, so keep backups of your library.
+<a id="no-way-around"></a>
+
+### Why there's no good way around it
+
+Writing a tag into a file changes its bytes, so its SHA-1 changes. That leaves Immich holding one stored checksum for a file that now exists in two versions: the edited file on the server, and the untouched original still on the phone. The stored value can match one of them, never both.
+
+| What happens to Immich's stored checksum | Checksum files integrity check | Phone backup |
+|---|---|---|
+| **Left as it was at upload** (this version) | Every edited file reports a mismatch, every night, forever. You have to turn the check off. | The phone's original still matches, so it isn't uploaded again |
+| **Updated to match the edited file** (versions before 1.1.4, `CHECKSUM_REPAIR=1`, or any script that "fixes" checksums) | Clean | The phone's original no longer matches anything. It is uploaded again, which [starts the upload loop](#upload-loop) |
+| **Original file restored** from its `_original` backup | Clean | Clean, but the metadata is gone from the file, which defeats the point |
+
+There is no fourth row:
+
+- **Sidecars** don't change the original, so they don't have this problem, but they're a different tool. `immich-exif` writes into the file itself.
+- **Turning off the integrity check** only hides the first row's symptom. See [below](#checksum-check-off).
+- **Any other copy of an edited file** is a stranger to Immich, even with the checksums left alone: a photo downloaded from Immich to a phone, a folder synced back by Syncthing, or an export re-imported with the Immich CLI. Its hash isn't on file, so if a phone or the CLI meets it, it is uploaded as a new asset.
+- **Anything that later sets the checksums to match the files on disk** moves you from the first row to the second: a repair script, a database restore, or a future Immich feature. Any phone that still holds the originals will start uploading them again.
+
+<a id="upload-vs-external"></a>
+
+### Upload library vs External Libraries
+
+Immich keeps photos in two very different kinds of folder, and the risk is not the same for both.
+
+| | Upload library | External Library |
+|---|---|---|
+| What it is | Immich's own storage (`UPLOAD_LOCATION` on the host, `/usr/src/app/upload` or `/data` inside `immich-server`) | Folders you add under **Administration → External Libraries** |
+| Who puts files there | Immich: phone app backups, web uploads, CLI uploads | You. Immich only reads them and picks up changes when it rescans |
+| Does the phone app back up into it? | **Yes.** These are the files phones compare their photos against | **No.** Phone backups never go into an External Library |
+| Risk of editing the files | Upload loop as soon as stored checksums are changed to match; permanent integrity-check failures otherwise | No upload loop from phone backups. Immich re-reads the changed files on its next library scan |
+
+**Lowest-risk setup:** mount only your External Library folders into `immich-exif`, and leave the upload library out. Assets in the upload library then log `File missing` and are skipped. That is noisy, but it is the whole point. Photos backed up from a phone are never edited.
+
+If you do mount the upload library, assume every phone backing up to that account is exposed to the loop the moment anything changes a stored checksum.
+
+<a id="checksum-check-off"></a>
+
+### What turning off "Checksum files" does and doesn't do
+
+Immich's integrity checks include a nightly **Checksum files** job (on by default, 3 AM). With `immich-exif` running, it lists every file the tool has written. Nothing happens to those photos automatically, but on Immich's integrity report page, **deleting a checksum-mismatch entry moves that photo to the trash, and "delete all" trashes every listed photo**. Turn it off under **Administration → Settings → Integrity checks → Checksum files**.
+
+**What turning it off does:**
+
+- Stops the nightly re-hash, and with it the thousands of `File failed checksum` warnings.
+- Keeps the integrity report empty, so there is nothing to trash by accident.
+
+**What turning it off does *not* do:**
+
+- **It doesn't change any stored checksum.** Every edited file still disagrees with Immich. You just stop being told.
+- **It doesn't prevent or stop the upload loop.** Phone backups compare against the stored checksums whatever this setting says.
+- **It doesn't make the files match again.** If you turn the check back on later, every edited file is flagged again, unless you [restore the originals](#stopping).
+- **It doesn't protect your files.** Immich can no longer detect real corruption, such as a failing disk or a bad copy, so keep independent backups.
+- **It doesn't affect the "Untracked files" check.** That check lists the `_original` backups, and deleting those entries deletes the backups.
 
 If you leave it on, never use delete on checksum-mismatch entries for files `immich-exif` has written.
 
-### Upgrading from a version that updated checksums
+<a id="upload-loop"></a>
 
-Photos written by earlier versions have stored checksums that match the edited file, not the phone's copy. If a phone still has those photos and backs them up, they are uploaded again as duplicates (Immich's duplicate check is by checksum, so the edited and original versions both get in).
+### The upload loop
 
-- Stop phone backups for the affected account until this is sorted out.
-- Deduplicate in Immich (**Utilities → Review duplicates**; run the **Duplicate Detection** job first if the list is empty). **Keep the copy the phone uploaded**: its stored checksum matches the phone, so it won't be uploaded again. The older copy's stored checksum never will. Check which albums, favorites, descriptions and people your Immich version carries over when resolving duplicates before deleting in bulk.
-- The next `immich-exif` run writes the metadata into the copies you kept, without touching their stored checksums.
-- Remove `CHECKSUM_REPAIR` and the `DB_*` settings from your configuration.
+This happened to my own library. Before 1.1.4, `immich-exif` updated Immich's stored checksum after every write so the integrity check stayed clean. On an account that a phone backs up to, that sets off a loop:
+
+1. A photo is backed up from the phone. Immich stores the checksum of the phone's original.
+2. `immich-exif` writes metadata into the server's copy and updates the stored checksum to match the edited file.
+3. The phone app hashes its original and asks the server about it. That checksum is no longer on file, so the app concludes the photo was never backed up and **uploads it again as a new asset**.
+4. `immich-exif` sees a new asset, edits it, and updates *its* checksum too. The phone's original is a stranger again.
+5. The next backup uploads it again. Repeat for every photo still on the phone, on every backup.
+
+How to recognise it:
+
+- **Numbered file names in the upload library.** Immich adds `+1`, `+2`, … when a file name already exists in a folder, so you'll see names like `PXL_20261128_202045681+13.jpg`. That one was the fourteenth copy of a single photo.
+- **The phone's backup count never reaches zero**, however many times it finishes.
+- **The same photo appears in the timeline again and again**, and storage use keeps climbing.
+- **Motion photos duplicate twice over.** Each copy of a Pixel or iPhone motion photo brings its own hidden video clip.
+
+**Stop it straight away:** turn off backup in the Immich app on every affected phone, then stop `immich-exif`. Then choose a recovery below.
+
+This version no longer updates stored checksums, so it doesn't start the loop by itself. But as the [table above](#no-way-around) shows, the loop is only ever one checksum change away while phones still hold the originals.
+
+<a id="recovering"></a>
+
+### Recovering from the upload loop
+
+Both routes start with phone backups off and `immich-exif` stopped. Take a backup of Immich's database first. Then remove `CHECKSUM_REPAIR` and any `DB_*` settings from your configuration.
+
+**Option A: keep the copies the phone uploaded.**
+
+1. Deduplicate in Immich (**Utilities → Review duplicates**; run the **Duplicate Detection** job first if the list is empty). In each group, **keep the copy the phone uploaded**: its stored checksum matches the phone, so it won't be uploaded again. Check which albums, favorites, descriptions and people your Immich version carries over when resolving duplicates before deleting in bulk.
+2. Turn phone backup back on. The count should settle at zero.
+3. If you keep running `immich-exif`, it writes the metadata into the copies you kept without touching their stored checksums. Leave **Checksum files** off.
+
+**Option B: keep the edited files and make the phone forget its originals.** I used this route.
+
+1. Delete the extra copies, keeping one per photo. Keep the oldest, because that's the one with your albums, faces and descriptions attached.
+2. With `immich-server` stopped and Postgres running, set each asset's stored checksum to the SHA-1 of its file on disk. Immich allows only one asset per checksum per user, so any two assets whose files are now byte-identical will collide. Delete one of each such pair, through Immich's API or web UI rather than the database. Collisions on hidden `-MP.mp4` motion clips go away when you delete the photo that owns them.
+3. On each phone, delete the local originals of the affected photos. Their hashes will never match the server again. Make sure they're safe on the Immich server, or wherever else you keep them, before you do.
+4. Turn phone backup back on. Photos taken from now on upload once, as normal.
+5. Stop using `immich-exif` on that account. The stored checksums now match the files, so **Checksum files** can be turned back on, as long as nothing edits the files again.
+
+Option B doesn't need the `_original` backups.
 
 <a id="description-tools"></a>
 
@@ -417,7 +531,7 @@ A photo may be written twice; that is expected and harmless. Nothing flows from 
 
 Stopping the container leaves every file it wrote edited, so those files keep failing Immich's checksum check. You have two options.
 
-**Keep the metadata in the files.** Leave the **Checksum files** check off. Nothing else needs to change. Don't update Immich's stored checksums to match the edited files: for any photo still on a phone, that makes the phone upload it again (the reason this tool leaves them alone).
+**Keep the metadata in the files.** Leave the **Checksum files** check off. Nothing else needs to change. Don't update Immich's stored checksums to match the edited files while any phone still holds the originals: that [starts the upload loop](#upload-loop). [Option B](#recovering) covers doing it safely.
 
 **Undo the writes, then turn the check back on.** This needs the `_original` backups (`EXIF_KEEP_BACKUPS=1`, the default, and backups never deleted).
 
@@ -430,7 +544,7 @@ Stopping the container leaves every file it wrote edited, so those files keep fa
 3. In Immich, turn **Checksum files** back on and run it once by hand (**Administration → Jobs**, or wait for 3 AM). It checks up to an hour's worth of files per run and continues the next night, so a large library takes several nights.
 4. Check the integrity report. Ideally it is empty. Anything still listed is one of these:
    - A file with no backup (written with `EXIF_KEEP_BACKUPS=0`, or backup deleted). It keeps the metadata and stays a mismatch.
-   - A file written by a version before 1.1.4, which changed Immich's stored checksum to match the edited file. After the restore, the stored checksum no longer matches. If a phone uploaded the same photo again, that newer copy matches the phone; consider keeping that one (see [Upgrading from a version that updated checksums](#checksums)).
+   - A file written by a version before 1.1.4, which changed Immich's stored checksum to match the edited file. After the restore, the stored checksum no longer matches. If a phone uploaded the same photo again, that newer copy matches the phone; consider keeping that one (see [Recovering from the upload loop](#recovering)).
    - A file that really is damaged. Restore it from your own backups.
 
    Deleting an entry from the report trashes the photo, so only delete ones you mean to remove.
@@ -507,11 +621,11 @@ Keywords were removed because they matched both the on-disk state and the previo
 
 ### Immich reports checksum mismatches
 
-Expected: every file `immich-exif` writes no longer matches the checksum Immich stored at upload, and that is what keeps phone backups from uploading it again. Turn off Immich's **Checksum files** integrity check, and never delete checksum-mismatch entries for these files: that trashes the photos. See [Why Immich's checksum is left alone](#checksums).
+Expected: every file `immich-exif` writes no longer matches the checksum Immich stored at upload, and that is what keeps phone backups from uploading it again. Turn off Immich's **Checksum files** integrity check, and never delete checksum-mismatch entries for these files: that trashes the photos. See [The checksum problem](#checksums).
 
 ### Phones upload photos Immich already has
 
-Usually photos written by an older `immich-exif` that updated Immich's checksums. See [Upgrading from a version that updated checksums](#checksums).
+This is [the upload loop](#upload-loop). Turn off backup on the phone straight away. The usual causes are photos written by an older `immich-exif` that updated Immich's checksums, or a script that later set the checksums to match the edited files. A phone that holds an *edited* copy (for example, one downloaded from Immich) also uploads it as new. See [Recovering from the upload loop](#recovering).
 
 ### Immich logs `TypeError: Cannot read properties of undefined (reading 'length')` in `hasTaggedFaces`
 
@@ -522,7 +636,7 @@ exiftool -r -q -if 'defined $RegionAppliedToDimensionsW and not defined $RegionA
   -p '$Directory/$FileName' /path/to/library
 ```
 
-Removing the empty block (`exiftool -XMP-mwg-rs:RegionInfo= file.jpg`) fixes the crash. Leave Immich's stored checksum as it is (see [Why Immich's checksum is left alone](#checksums)).
+Removing the empty block (`exiftool -XMP-mwg-rs:RegionInfo= file.jpg`) fixes the crash. Leave Immich's stored checksum as it is (see [The checksum problem](#checksums)).
 
 ### Face names missing from photos
 
