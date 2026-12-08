@@ -8,6 +8,10 @@ name: Update ExifTool
 # the official https://exiftool.org/checksums-<version>.txt, and opens a PR
 # that bumps both values. Merging that PR and tagging a release ships it.
 #
+# exiftool.org often times out for GitHub-hosted runners, so if it can't be
+# reached the version and checksum are read from the CHECKSUMS file ExifTool's
+# author publishes on CPAN instead.
+#
 # Can also be run manually: Actions tab -> "Update ExifTool" -> Run workflow.
 #
 # Requires: Settings -> Actions -> General -> Workflow permissions ->
@@ -44,21 +48,61 @@ jobs:
             exit 1
           fi
 
-          latest="$(curl -fsSL --retry 3 https://exiftool.org/ver.txt | tr -d '[:space:]')"
+          # exiftool.org sometimes refuses or throttles GitHub-hosted runners
+          # (connect timeouts), so every request fails fast and each value
+          # has a fallback: the CHECKSUMS file PAUSE publishes next to the
+          # tarballs on CPAN (https://cpan.metacpan.org/authors/id/E/EX/EXIFTOOL/).
+          fetch() {
+            curl -fsSL --connect-timeout 15 --max-time 60 --retry 2 --retry-all-errors "$@"
+          }
+          cpan_dir="https://cpan.metacpan.org/authors/id/E/EX/EXIFTOOL"
+          cpan_sums=""
+          get_cpan_sums() {
+            if [ -z "$cpan_sums" ]; then
+              cpan_sums="$(fetch "${cpan_dir}/CHECKSUMS" 2>/dev/null || true)"
+            fi
+            printf '%s\n' "$cpan_sums"
+          }
+
+          # Latest version: exiftool.org first, then the newest tarball CPAN lists.
+          latest="$(fetch https://exiftool.org/ver.txt 2>/dev/null | tr -d '[:space:]' || true)"
           if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::Unexpected ver.txt contents: '${latest}'"
+            echo "::warning::Could not read exiftool.org/ver.txt (got '${latest}'); falling back to CPAN."
+            latest="$(get_cpan_sums \
+              | grep -oE "Image-ExifTool-[0-9]+\.[0-9]+\.tar\.gz" \
+              | sed -e 's/^Image-ExifTool-//' -e 's/\.tar\.gz$//' \
+              | sort -uV | tail -n1 || true)"
+          fi
+          if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Could not determine the latest ExifTool version from exiftool.org or CPAN."
             exit 1
           fi
           echo "Pinned: ${current_version}  Latest: ${latest}"
 
-          # Official checksum for the latest release.
-          sums="$(curl -fsSL --retry 3 "https://exiftool.org/checksums-${latest}.txt")"
+          # Official checksum for the latest release: exiftool.org first,
+          # then CPAN's CHECKSUMS file.
           tarball="Image-ExifTool-${latest}.tar.gz"
-          official_sha="$(printf '%s\n' "$sums" \
-            | sed -n "s/^SHA2-256(${tarball//./\\.})= *\([0-9a-f]\{64\}\).*/\1/p" | head -n1)"
+          official_sha=""
+          sha_source="https://exiftool.org/checksums-${latest}.txt"
+          sums="$(fetch "$sha_source" 2>/dev/null || true)"
+          if [ -n "$sums" ]; then
+            official_sha="$(printf '%s\n' "$sums" \
+              | sed -n "s/^SHA2-256(${tarball//./\\.})= *\([0-9a-f]\{64\}\).*/\1/p" | head -n1)"
+          fi
           if [ -z "$official_sha" ]; then
-            echo "::error::No SHA2-256 line for ${tarball} in checksums-${latest}.txt"
-            exit 1
+            echo "::warning::No checksum from exiftool.org for ${tarball}; trying CPAN CHECKSUMS."
+            sha_source="${cpan_dir}/CHECKSUMS"
+            official_sha="$(get_cpan_sums \
+              | grep -F -A8 "'${tarball}'" \
+              | grep -m1 "'sha256'" \
+              | grep -oE '[0-9a-f]{64}' || true)"
+          fi
+          if [ -z "$official_sha" ]; then
+            # Not published anywhere reachable yet (or both hosts are down);
+            # next week's run (or a manual one) will try again.
+            echo "::warning::No SHA-256 for ${tarball} from exiftool.org or CPAN; skipping."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           if [ "$latest" = "$current_version" ] && [ "$official_sha" = "$current_sha" ]; then
@@ -73,7 +117,7 @@ jobs:
           for url in \
               "https://sourceforge.net/projects/exiftool/files/${tarball}/download" \
               "https://cpan.metacpan.org/authors/id/E/EX/EXIFTOOL/${tarball}"; do
-            if curl -fsSL --retry 3 --max-time 300 "$url" -o /tmp/et.tgz \
+            if curl -fsSL --connect-timeout 20 --retry 3 --max-time 300 "$url" -o /tmp/et.tgz \
                && echo "${official_sha}  /tmp/et.tgz" | sha256sum -c -; then
               downloaded="$url"; break
             fi
@@ -93,6 +137,7 @@ jobs:
             echo "current_version=${current_version}"
             echo "latest=${latest}"
             echo "sha=${official_sha}"
+            echo "sha_source=${sha_source}"
             echo "source=${downloaded}"
           } >> "$GITHUB_OUTPUT"
 
@@ -104,6 +149,7 @@ jobs:
           LATEST: ${{ steps.check.outputs.latest }}
           SHA: ${{ steps.check.outputs.sha }}
           SOURCE: ${{ steps.check.outputs.source }}
+          SHA_SOURCE: ${{ steps.check.outputs.sha_source }}
           BASE: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
@@ -139,7 +185,7 @@ jobs:
           | before | \`${CURRENT}\` | (previous pin) |
           | after | \`${LATEST}\` | \`${SHA}\` |
 
-          - Checksum taken from https://exiftool.org/checksums-${LATEST}.txt and verified against the tarball downloaded from ${SOURCE}.
+          - Checksum taken from ${SHA_SOURCE} and verified against the tarball downloaded from ${SOURCE}.
           - Release notes: https://exiftool.org/history.html
 
           Merge, then tag a release to publish an image with the new ExifTool.
