@@ -3,7 +3,8 @@ name: Update ExifTool
 # Dependabot can't track ExifTool (it is a tarball download, not a package),
 # so this does the same job: once a week it compares the version pinned in
 # the Dockerfile (EXIFTOOL_VERSION / EXIFTOOL_SHA256) with the latest release
-# listed at https://exiftool.org/ver.txt. If they differ, or the pinned
+# tagged in https://github.com/exiftool/exiftool (exiftool.org/ver.txt is the
+# fallback). If they differ, or the pinned
 # checksum is wrong, it downloads the tarball, verifies its SHA-256 against
 # the official https://exiftool.org/checksums-<version>.txt, and opens a PR
 # that bumps both values. Merging that PR and tagging a release ships it.
@@ -39,6 +40,8 @@ jobs:
 
       - name: Compare pinned and latest versions
         id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           current_version="$(sed -n 's/^ARG EXIFTOOL_VERSION=//p' Dockerfile)"
@@ -64,8 +67,16 @@ jobs:
             printf '%s\n' "$cpan_sums"
           }
 
-          # Latest version: exiftool.org first, then the newest tarball CPAN lists.
-          latest="$(fetch https://exiftool.org/ver.txt 2>/dev/null | tr -d '[:space:]' || true)"
+          # Latest version: newest tag of the author's GitHub repo first (the
+          # API is reachable from GitHub's own network), then exiftool.org,
+          # then the newest tarball CPAN lists.
+          latest="$(gh api --paginate 'repos/exiftool/exiftool/tags?per_page=100' \
+              --jq '.[].name' 2>/dev/null \
+            | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+$' | sort -uV | tail -n1 || true)"
+          if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "::warning::No usable tag from github.com/exiftool/exiftool; trying exiftool.org."
+            latest="$(fetch https://exiftool.org/ver.txt 2>/dev/null | tr -d '[:space:]' || true)"
+          fi
           if ! [[ "$latest" =~ ^[0-9]+\.[0-9]+$ ]]; then
             echo "::warning::Could not read exiftool.org/ver.txt (got '${latest}'); falling back to CPAN."
             latest="$(get_cpan_sums \
