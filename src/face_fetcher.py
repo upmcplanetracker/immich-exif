@@ -10,17 +10,19 @@
 #
 #   {
 #       'name':         str,          # person name (may be '' for unnamed faces)
-#       'x1':           int,          # bounding box pixel coords from Immich
-#       'y1':           int,
-#       'x2':           int,
-#       'y2':           int,
-#       'image_width':  int,          # full image dimensions reported by Immich
-#       'image_height': int,
+#       'x1':           int | None,   # bounding box pixel coords from Immich
+#       'y1':           int | None,   # (all None when Immich sent no usable box)
+#       'x2':           int | None,
+#       'y2':           int | None,
+#       'image_width':  int | None,   # full image dimensions reported by Immich
+#       'image_height': int | None,
 #   }
 #
 # Faces whose `person` object is absent or whose name is empty are retained in
 # the list; ExifWriter writes XMP:PersonInImage only for named ones and never
-# writes MWG face regions.
+# writes MWG face regions. Box fields are None when Immich sends no usable
+# box: only the name is written, so a missing box must never drop a name
+# (that would remove the person from the file).
 #
 # fetch_asset_faces() returns None (not []) when the lookup fails, so callers
 # can tell "this asset has no faces" apart from "we could not find out".
@@ -70,6 +72,39 @@ def _api_base_url(base_url: str) -> str:
     if not base.endswith('/api'):
         base += '/api'
     return base
+
+
+_NO_BOX = {'x1': None, 'y1': None, 'x2': None, 'y2': None,
+           'image_width': None, 'image_height': None}
+
+
+def _bounding_box(raw: Dict[str, Any], idx: int, asset_id: str) -> Dict[str, Any]:
+    """Return the clamped box of one Immich face, or all-None if unusable."""
+    try:
+        x1 = int(raw['boundingBoxX1'])
+        y1 = int(raw['boundingBoxY1'])
+        x2 = int(raw['boundingBoxX2'])
+        y2 = int(raw['boundingBoxY2'])
+        image_width = int(raw['imageWidth'])
+        image_height = int(raw['imageHeight'])
+    except (KeyError, TypeError, ValueError) as exc:
+        logger.debug("fetch_asset_faces: incomplete bbox for face %d of asset "
+                     "%s: %s", idx, asset_id, exc)
+        return dict(_NO_BOX)
+    if x1 >= x2 or y1 >= y2 or image_width <= 0 or image_height <= 0:
+        logger.debug("fetch_asset_faces: degenerate bbox (%d,%d,%d,%d) "
+                     "img(%dx%d) for face %d of asset %s", x1, y1, x2, y2,
+                     image_width, image_height, idx, asset_id)
+        return dict(_NO_BOX)
+    # Clamp to the image to guard against Immich rounding errors.
+    return {
+        'x1': max(0, min(x1, image_width)),
+        'y1': max(0, min(y1, image_height)),
+        'x2': max(0, min(x2, image_width)),
+        'y2': max(0, min(y2, image_height)),
+        'image_width': image_width,
+        'image_height': image_height,
+    }
 
 
 def fetch_asset_faces(
@@ -152,49 +187,13 @@ def fetch_asset_faces(
             )
             continue
 
-        # Extract bounding box — all four corners must be present and numeric.
-        try:
-            x1 = int(raw['boundingBoxX1'])
-            y1 = int(raw['boundingBoxY1'])
-            x2 = int(raw['boundingBoxX2'])
-            y2 = int(raw['boundingBoxY2'])
-            image_width  = int(raw['imageWidth'])
-            image_height = int(raw['imageHeight'])
-        except (KeyError, TypeError, ValueError) as exc:
-            logger.debug(
-                "fetch_asset_faces: incomplete bbox for face %d of asset %s: %s",
-                idx, asset_id, exc,
-            )
-            continue
-
-        # Sanity-check the bbox — skip degenerate boxes.
-        if x1 >= x2 or y1 >= y2 or image_width <= 0 or image_height <= 0:
-            logger.debug(
-                "fetch_asset_faces: degenerate bbox (%d,%d,%d,%d) img(%dx%d) "
-                "for face %d of asset %s — skipped",
-                x1, y1, x2, y2, image_width, image_height, idx, asset_id,
-            )
-            continue
-
-        # Clamp bbox to image dimensions to guard against Immich rounding errors.
-        x1 = max(0, min(x1, image_width))
-        x2 = max(0, min(x2, image_width))
-        y1 = max(0, min(y1, image_height))
-        y2 = max(0, min(y2, image_height))
-
         # Person name (may be absent or empty for unrecognised faces).
-        person: Optional[Dict[str, Any]] = raw.get('person') or {}
-        name: str = (person.get('name') or '').strip()
+        person = raw.get('person')
+        name = ''
+        if isinstance(person, dict):
+            name = str(person.get('name') or '').strip()
 
-        faces.append({
-            'name':         name,
-            'x1':           x1,
-            'y1':           y1,
-            'x2':           x2,
-            'y2':           y2,
-            'image_width':  image_width,
-            'image_height': image_height,
-        })
+        faces.append({'name': name, **_bounding_box(raw, idx, asset_id)})
 
     logger.debug(
         "fetch_asset_faces: asset %s — %d faces returned, %d valid",

@@ -4,6 +4,8 @@ import logging
 import random
 import threading
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Dict, Generator, List, Optional
 
 import requests
@@ -26,6 +28,40 @@ class ImmichServerError(ImmichError):
 
 class ImmichResponseError(ImmichError):
     """Response was not parseable as expected."""
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Return the wait in seconds from a Retry-After header, or None.
+
+    The header is either a number of seconds or an HTTP date.
+    """
+    if not value:
+        return None
+    value = value.strip()
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+
+
+def _parse_http_date(value: Optional[str]) -> Optional[datetime]:
+    """Parse an HTTP Date header into an aware UTC datetime, or None."""
+    if not value:
+        return None
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return when.astimezone(timezone.utc)
 
 
 class ApiKeyPool:
@@ -79,6 +115,9 @@ class ImmichApiClient:
             api_keys = [api_keys]
         self._pool = ApiKeyPool(list(api_keys))
         self.max_retries = max_retries
+        # Server clock from the Date header of the latest successful
+        # response; used for the sync watermark (see SyncEngine.run_sync).
+        self.last_server_time: Optional[datetime] = None
         self.session = requests.Session()
         self.session.headers.update({
             'Accept': 'application/json',
@@ -126,8 +165,7 @@ class ImmichApiClient:
                     break  # rotate key, don't retry this one
 
                 if last_status == 429:
-                    retry_after = r.headers.get('Retry-After')
-                    override = float(retry_after) if retry_after else None
+                    override = _parse_retry_after(r.headers.get('Retry-After'))
                     if attempt == self.max_retries:
                         break  # rotate
                     self._sleep(attempt, f"429 on {endpoint}", override=override)
@@ -141,6 +179,9 @@ class ImmichApiClient:
                     continue
 
                 r.raise_for_status()
+                server_time = _parse_http_date(r.headers.get('Date'))
+                if server_time is not None:
+                    self.last_server_time = server_time
                 if not r.content:
                     return {}
                 try:
@@ -162,7 +203,10 @@ class ImmichApiClient:
     # ----- API methods -----
     def search_assets_updated_since(self, timestamp: str,
                                     page: Optional[int] = None) -> Dict[str, Any]:
-        payload: Dict[str, Any] = {'updatedAfter': timestamp}
+        # size is sent explicitly: the short-page check in
+        # get_all_assets_paginated relies on knowing the page size.
+        payload: Dict[str, Any] = {'updatedAfter': timestamp,
+                                   'size': self.DEFAULT_PAGE_SIZE}
         if page is not None:
             payload['page'] = page
         return self._make_request('POST', '/api/search/metadata', json=payload)
@@ -222,10 +266,17 @@ class ImmichApiClient:
 
 
             if next_page is not None and next_page != '':
+                # Guessing the next page on a bad value could skip assets
+                # silently; fail the sync so it is retried instead.
                 try:
-                    page = int(next_page)
-                except (TypeError, ValueError):
-                    page += 1
+                    next_number = int(next_page)
+                except (TypeError, ValueError) as e:
+                    raise ImmichResponseError(
+                        f"Invalid metadata-search nextPage {next_page!r}") from e
+                if next_number <= page:
+                    raise ImmichResponseError(
+                        f"Non-advancing metadata-search nextPage {next_number}")
+                page = next_number
             else:
                 # Older API without nextPage: stop on a short page.
                 if len(items) < self.DEFAULT_PAGE_SIZE:
@@ -234,7 +285,19 @@ class ImmichApiClient:
 
 
     def get_asset_by_id(self, asset_id: str) -> Dict[str, Any]:
-        return self._make_request('GET', f'/api/assets/{asset_id}')
+        """Return one asset. Raises ImmichResponseError on a malformed body.
+
+        An empty or foreign body (for example from a proxy) must not be
+        mistaken for "owned by another user", which drops its sync state.
+        """
+        asset = self._make_request('GET', f'/api/assets/{asset_id}')
+        if not isinstance(asset, dict) or asset.get('id') != asset_id:
+            raise ImmichResponseError(
+                f"Unexpected response for asset {asset_id}: "
+                f"{type(asset).__name__} without matching id")
+        if not asset.get('ownerId'):
+            raise ImmichResponseError(f"Asset {asset_id} has no ownerId")
+        return asset
 
     def get_current_user(self) -> Dict[str, Any]:
         """Return the authenticated user's profile (name, email, id, …)."""
@@ -328,12 +391,18 @@ class ImmichApiClient:
         albums = self.get_all_albums()  # raises on failure
         total = len(albums)
         for index, album in enumerate(albums, start=1):
-            album_name = album.get('albumName') or ''
-            album_id = album.get('id') or ''
-            if not album_name or not album_id:
+            if not isinstance(album, dict) or not album.get('id'):
                 raise ImmichResponseError(
-                    f"Album list contains an entry without a name or ID: {album!r}"
+                    f"Album list contains an entry without an ID: {album!r}"
                 )
+            album_id = album['id']
+            album_name = album.get('albumName') or ''
+            if not isinstance(album_name, str) or not album_name.strip():
+                # Immich allows untitled albums. They give no keyword, so
+                # their members are simply not mapped to one.
+                logger.info("Skipping untitled album %s (no keyword to write)",
+                            album_id)
+                continue
             try:
                 for batch in self.get_album_assets_paginated(album_id):
                     for asset in batch:

@@ -1,24 +1,34 @@
+import glob
+import json
 import logging
+import logging.handlers
 import os
+import re
 import signal
+import sys
 import threading
 import time
 import traceback
 from datetime import datetime, timedelta
-from typing import List, Mapping
+from typing import List, Mapping, Optional
 
 from .config import Config
 from .exif_writer import ExifWriter
 from .immich_client import ImmichApiClient
-from .state_manager import StateManager
+from .state_manager import StateLoadError, StateManager
 from .sync_engine import SyncEngine
+
+# Rotate the log file instead of letting it grow without bound.
+LOG_MAX_BYTES = 10 * 1024 * 1024
+LOG_BACKUP_COUNT = 5
+
+# Immich user IDs are UUIDs. They become part of a file name, so anything
+# else from the API is refused rather than used as a path.
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 
 
 def setup_logging(config: Config) -> logging.Logger:
-    # File logging is optional. Defaults to enabled to preserve existing behavior.
-    log_to_file = os.environ.get("LOG_TO_FILE", "true").strip().lower() in {
-        "1", "true", "yes", "on"
-    }
+    log_to_file = config.log_to_file
 
     fmt = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
     level = getattr(logging, config.log_level.upper())
@@ -38,7 +48,9 @@ def setup_logging(config: Config) -> logging.Logger:
         if log_dir:
             os.makedirs(log_dir, exist_ok=True)
 
-        file_handler = logging.FileHandler(config.log_file)
+        file_handler = logging.handlers.RotatingFileHandler(
+            config.log_file, maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT, encoding='utf-8')
         file_handler.setLevel(level)
         file_handler.setFormatter(formatter)
         root.addHandler(file_handler)
@@ -84,16 +96,96 @@ def removed_setting_warnings(environ: Mapping[str, str]) -> List[str]:
 
 
 def _state_path_for_account(base_path: str, account_number: int) -> str:
-    # Preserve the existing state file for account 1.
+    """Positional state path used before state files were keyed by user."""
     if account_number == 1:
         return base_path
     root, extension = os.path.splitext(base_path)
     return f"{root}.account-{account_number}{extension or '.json'}"
 
 
-def main():
+def _state_path_for_owner(base_path: str, owner_id: str) -> str:
+    """State path for one Immich user: <root>.user-<owner_id><ext>.
+
+    Keyed by user, not by the key's position in IMMICH_API_KEYS, so
+    reordering, adding or removing keys never hands one user's state to
+    another (which forced a full re-sync and lost keyword tracking).
+    """
+    if not _SAFE_ID_RE.match(owner_id):
+        raise ValueError(f"Refusing unexpected Immich user ID {owner_id!r}")
+    root, extension = os.path.splitext(base_path)
+    return f"{root}.user-{owner_id}{extension or '.json'}"
+
+
+def _stored_owner(path: str) -> Optional[str]:
+    """Return the owner_id recorded in a state file.
+
+    Returns "" when the file records no owner (pre-owner-scoping), and None
+    when it is missing or unreadable (never migrated).
+    """
+    try:
+        with open(path, encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    owner = data.get("owner_id")
+    return owner if isinstance(owner, str) and owner else ""
+
+
+def resolve_state_path(base_path: str, owner_id: str, account_number: int,
+                       dry_run: bool, logger: logging.Logger) -> str:
+    """Return this user's state file, migrating a positional one once.
+
+    A positional file (sync_state.json, sync_state.account-N.json) is
+    adopted if it records this user, or if it records no user and sits at
+    this key's position (the pre-owner-scoping layout). It is renamed, so
+    the next run finds it by user. In dry-run nothing is renamed; the old
+    file is read in place.
+    """
+    target = _state_path_for_owner(base_path, owner_id)
+    if os.path.exists(target):
+        return target
+
+    root, extension = os.path.splitext(base_path)
+    legacy = [base_path] + sorted(
+        glob.glob(f"{glob.escape(root)}.account-*{extension or '.json'}"))
+    source = next(
+        (p for p in legacy if os.path.exists(p) and _stored_owner(p) == owner_id),
+        None,
+    )
+    if source is None:
+        positional = _state_path_for_account(base_path, account_number)
+        if os.path.exists(positional) and _stored_owner(positional) == "":
+            source = positional
+    if source is None:
+        return target
+
+    if dry_run:
+        logger.info("DRY RUN: would rename state file %s -> %s", source, target)
+        return source
+    os.rename(source, target)
+    logger.info("Migrated state file %s -> %s (state files are now keyed by "
+                "Immich user)", source, target)
+    return target
+
+
+def remove_stale_state_temps(base_path: str, logger: logging.Logger) -> None:
+    """Delete temp files left in the state folder by a killed save."""
+    state_dir = os.path.dirname(base_path) or "."
+    for path in glob.glob(os.path.join(glob.escape(state_dir), ".sync-state-*.tmp")):
+        try:
+            os.unlink(path)
+            logger.info("Removed leftover temp state file %s", path)
+        except OSError as exc:
+            logger.warning("Could not remove leftover temp file %s: %s", path, exc)
+
+
+def main() -> int:
+    """Run the sync loop. Returns the process exit code (1 on fatal error)."""
     logger = None
     exif_writer = None
+    exit_code = 0
     stop_event = threading.Event()
 
     def _on_signal(signum, _frame):
@@ -124,15 +216,19 @@ def main():
         logger.info("Base state file: %s", config.state_file)
         logger.info(
             "Dry run: %s   Keep backups: %s   Encode faces: %s",
-            os.environ.get('EXIF_DRY_RUN', '0'),
-            os.environ.get('EXIF_KEEP_BACKUPS', '1'),
-            os.environ.get('ENCODE_FACES', '0'),
+            config.dry_run, config.keep_backups, config.encode_faces,
         )
         for message in removed_setting_warnings(os.environ):
             logger.warning(message)
         logger.info("=" * 60)
 
-        exif_writer = ExifWriter()
+        if not config.dry_run:
+            remove_stale_state_temps(config.state_file, logger)
+        exif_writer = ExifWriter(
+            dry_run=config.dry_run,
+            keep_backups=config.keep_backups,
+            encode_faces=config.encode_faces,
+        )
         run_number = 0
 
         while not stop_event.is_set():
@@ -153,9 +249,8 @@ def main():
                 if stop_event.is_set():
                     break
 
-                state_path = _state_path_for_account(
-                    config.state_file, account_number
-                )
+                state_path = None
+                account_name = f'account-{account_number}'
                 client = None
                 engine = None
 
@@ -166,22 +261,36 @@ def main():
                     # Resolve the Immich display name for this key once up front
                     # so every subsequent log line identifies the account by name
                     # rather than a positional index.
-                    owner_id = None
+                    # The user ID decides which files this key may write
+                    # and which state file it uses, so without it the
+                    # account is skipped.
                     try:
                         user_info = client.get_current_user()
-                        owner_id = user_info.get('id') or None
-                        account_name = (
-                            user_info.get('name')
-                            or user_info.get('email')
-                            or f'account-{account_number}'
-                        )
                     except Exception as exc:
-                        account_name = f'account-{account_number}'
-                        logger.warning(
-                            "Could not resolve display name for account %d "
-                            "(key suffix ...%s): %s — falling back to '%s'",
-                            account_number, api_key[-4:], exc, account_name,
+                        logger.error(
+                            "Account %d (key suffix ...%s): could not look up "
+                            "its Immich user (%s). The key needs the user.read "
+                            "permission. Skipping this account this cycle.",
+                            account_number, api_key[-4:], exc,
                         )
+                        cycle_errors += 1
+                        continue
+                    owner_id = (user_info or {}).get('id')
+                    if not isinstance(owner_id, str) or not owner_id:
+                        logger.error(
+                            "Account %d: Immich returned no user ID; skipping "
+                            "this account this cycle", account_number)
+                        cycle_errors += 1
+                        continue
+                    account_name = (
+                        user_info.get('name')
+                        or user_info.get('email')
+                        or account_name
+                    )
+                    state_path = resolve_state_path(
+                        config.state_file, owner_id, account_number,
+                        config.dry_run, logger,
+                    )
 
                     logger.info(
                         "Account %d/%d [%s] starting (state=%s, API key suffix=...%s)",
@@ -192,14 +301,23 @@ def main():
                         api_key[-4:],
                     )
 
-                    state_manager = StateManager(state_file_path=state_path)
+                    try:
+                        state_manager = StateManager(
+                            state_file_path=state_path, dry_run=config.dry_run)
+                    except StateLoadError as exc:
+                        logger.error(
+                            "Account %d/%d [%s]: %s. Skipping this account "
+                            "rather than overwriting its state; fix the file's "
+                            "permissions or storage.",
+                            account_number, len(api_keys), account_name, exc,
+                        )
+                        cycle_errors += 1
+                        continue
                     engine = SyncEngine(
                         client,
                         exif_writer,
                         state_manager,
                         path_mappings=config.path_mappings,
-                        # None makes the engine retry the lookup itself and
-                        # skip the account if the owner still can't be found.
                         owner_id=owner_id,
                     )
 
@@ -238,9 +356,10 @@ def main():
                 except Exception as exc:
                     cycle_errors += 1
                     logger.error(
-                        "Account %d/%d failed: %s",
+                        "Account %d/%d [%s] failed: %s",
                         account_number,
                         len(api_keys),
+                        account_name,
                         exc,
                     )
                     logger.error(traceback.format_exc())
@@ -275,11 +394,13 @@ def main():
             stop_event.wait(config.sync_interval)
 
     except Exception as exc:
+        # Non-zero so systemd (Restart=on-failure) and `podman ps` see it.
+        exit_code = 1
         if logger:
             logger.error("Fatal error: %s", exc)
             logger.error(traceback.format_exc())
         else:
-            print(f"Fatal error during startup: {exc}")
+            print(f"Fatal error during startup: {exc}", file=sys.stderr)
             traceback.print_exc()
     finally:
         if exif_writer is not None:
@@ -289,7 +410,8 @@ def main():
                 pass
         if logger:
             logger.info("Shutdown complete")
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

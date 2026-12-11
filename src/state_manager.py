@@ -1,18 +1,26 @@
 """Persistent sync state for the Immich EXIF writer.
 
-State is written atomically so an interrupted process cannot leave a partial
-JSON file. Schema v3 deliberately clears the v2 asset cache: earlier dry-runs
-could have recorded metadata even though no EXIF changes were written.
+State is written atomically (temp file, fsync, rename, directory fsync) so an
+interrupted process cannot leave a partial JSON file. Schema v3 deliberately
+clears the v2 asset cache: earlier dry-runs could have recorded metadata even
+though no EXIF changes were written.
+
+A state file that cannot be *read* (I/O or permission error) stops the
+account instead of starting empty, because the empty state would then be
+saved over the real one. A file that reads but is not valid state is moved
+aside (quarantined) first, so nothing is overwritten.
 """
 
 import copy
 import json
 import logging
 import os
+import shutil
 import tempfile
-import time
+from datetime import datetime
 from typing import Any, Dict, Optional, Set
 
+from .config import env_bool
 from .face_fetcher import face_names
 
 
@@ -28,6 +36,11 @@ _DEFAULT_STATE: Dict[str, Any] = {
     # one-time cleanup of entries owned by other users.
     "owner_id": None,
     "asset_metadata": {},
+    # Assets to retry on the next run whatever the watermark says:
+    # {asset_id: {"reason": "error" | "file_missing" | "not_reached",
+    #             "path": resolved local path or None}}
+    # Optional field: older versions ignore it, so no schema bump.
+    "pending": {},
     "stats": {
         "total_synced": 0,
         "last_sync_duration": 0.0,
@@ -36,24 +49,58 @@ _DEFAULT_STATE: Dict[str, Any] = {
 }
 
 
-def _env_bool(name: str, default: bool = False) -> bool:
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    return value.strip().lower() not in {"0", "false", "no", "off", ""}
+_PENDING_REASONS = {"error", "file_missing", "not_reached"}
+
+
+class StateLoadError(Exception):
+    """The state file exists but could not be read; do not overwrite it."""
+
+
+def _valid_timestamp(value: Any) -> bool:
+    """True if *value* is an ISO 8601 string Immich will accept."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    try:
+        datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _fsync_dir(path: str) -> None:
+    """Make a rename in *path* durable; best effort."""
+    try:
+        fd = os.open(path or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class StateManager:
     """Load, query, and safely persist per-asset sync metadata."""
 
-    def __init__(self, state_file_path: str = "/app/state/sync_state.json"):
+    def __init__(
+        self,
+        state_file_path: str = "/app/state/sync_state.json",
+        dry_run: Optional[bool] = None,
+    ):
+        """
+        Raises:
+            StateLoadError: the file exists but could not be read.
+            RuntimeError: the file was written by a newer schema.
+        """
         self.state_file_path = state_file_path
-        self.dry_run = _env_bool("EXIF_DRY_RUN", False)
+        self.dry_run = env_bool("EXIF_DRY_RUN", False) if dry_run is None else dry_run
         self._state: Dict[str, Any] = copy.deepcopy(_DEFAULT_STATE)
         self.load()
 
     def load(self) -> None:
-        """Load state, resetting older schemas and quarantining corrupt JSON."""
+        """Load state, resetting older schemas and quarantining invalid files."""
         if not os.path.exists(self.state_file_path):
             logger.info("No existing state file at %s", self.state_file_path)
             return
@@ -61,20 +108,23 @@ class StateManager:
         try:
             with open(self.state_file_path, "r", encoding="utf-8") as state_file:
                 loaded = json.load(state_file)
-        except json.JSONDecodeError as exc:
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             self._quarantine_corrupt_file(exc)
             return
         except OSError as exc:
-            logger.error("Could not read state file %s: %s", self.state_file_path, exc)
-            return
+            # Starting empty here would save the empty state over the real
+            # file at the end of the run. Skip the account instead.
+            raise StateLoadError(
+                f"Could not read state file {self.state_file_path}: {exc}"
+            ) from exc
 
         if not isinstance(loaded, dict):
-            logger.error("State file is not a JSON object; starting with empty state")
+            self._quarantine_corrupt_file("not a JSON object")
             return
 
         file_version = loaded.get("version", 1)
-        if not isinstance(file_version, int):
-            logger.warning("Invalid state schema version %r; starting fresh", file_version)
+        if not isinstance(file_version, int) or isinstance(file_version, bool):
+            self._quarantine_corrupt_file(f"invalid schema version {file_version!r}")
             return
 
         if file_version > _STATE_VERSION:
@@ -84,12 +134,9 @@ class StateManager:
             )
 
         if file_version < _STATE_VERSION:
-            old_stats = loaded.get("stats")
             self._state = copy.deepcopy(_DEFAULT_STATE)
-            if isinstance(old_stats, dict):
-                for key in self._state["stats"]:
-                    if key in old_stats:
-                        self._state["stats"][key] = old_stats[key]
+            self._load_stats(loaded.get("stats"))
+            self._keep_copy(f".v{file_version}.bak")
             logger.warning(
                 "State schema v%d -> v%d: clearing cached asset metadata and "
                 "last sync time to force a full re-sync. This also repairs "
@@ -99,45 +146,106 @@ class StateManager:
             )
             return
 
+        asset_metadata = loaded.get("asset_metadata", {})
+        if not isinstance(asset_metadata, dict):
+            self._quarantine_corrupt_file("asset_metadata is not an object")
+            return
+
         last_sync_time = loaded.get("last_sync_time")
-        self._state["last_sync_time"] = (
-            last_sync_time if isinstance(last_sync_time, str) else None
-        )
+        if last_sync_time is not None and not _valid_timestamp(last_sync_time):
+            # Immich would reject it with 400 on every run.
+            logger.warning(
+                "State last_sync_time %r is not a valid timestamp; doing a full "
+                "scan", last_sync_time)
+            last_sync_time = None
+        self._state["last_sync_time"] = last_sync_time
 
         owner_id = loaded.get("owner_id")
         self._state["owner_id"] = owner_id if isinstance(owner_id, str) else None
 
-        asset_metadata = loaded.get("asset_metadata")
-        if isinstance(asset_metadata, dict):
-            self._state["asset_metadata"] = asset_metadata
-        else:
-            logger.warning("State asset_metadata is not an object; starting with an empty cache")
+        # Drop malformed entries one by one instead of failing every run on
+        # them (or discarding the whole cache).
+        dropped = 0
+        for asset_id, entry in asset_metadata.items():
+            albums = entry.get("albums") if isinstance(entry, dict) else None
+            if not isinstance(entry, dict) or not (
+                albums is None or isinstance(albums, list)
+            ):
+                dropped += 1
+                continue
+            self._state["asset_metadata"][asset_id] = entry
+        if dropped:
+            logger.warning("Dropped %d malformed asset entries from state; those "
+                           "assets will be rechecked", dropped)
 
-        stats = loaded.get("stats")
-        if isinstance(stats, dict):
-            for key in self._state["stats"]:
-                if key in stats:
-                    self._state["stats"][key] = stats[key]
+        pending = loaded.get("pending")
+        if isinstance(pending, dict):
+            for asset_id, info in pending.items():
+                if isinstance(info, dict) and info.get("reason") in _PENDING_REASONS:
+                    path = info.get("path")
+                    self._state["pending"][asset_id] = {
+                        "reason": info["reason"],
+                        "path": path if isinstance(path, str) else None,
+                    }
 
-        logger.info("Loaded state: %d assets", len(self._state["asset_metadata"]))
+        self._load_stats(loaded.get("stats"))
 
-    def _quarantine_corrupt_file(self, error: Exception) -> None:
-        stamp = time.strftime("%Y%m%dT%H%M%S")
+        logger.info("Loaded state: %d assets, %d pending retry",
+                    len(self._state["asset_metadata"]),
+                    len(self._state["pending"]))
+
+    def _load_stats(self, stats: Any) -> None:
+        """Copy numeric stats, ignoring anything that isn't a number."""
+        if not isinstance(stats, dict):
+            return
+        for key, default in _DEFAULT_STATE["stats"].items():
+            value = stats.get(key)
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                self._state["stats"][key] = type(default)(value)
+
+    def _keep_copy(self, suffix: str) -> None:
+        """Copy the current file to <path><suffix> once (not in dry-run)."""
+        if self.dry_run:
+            return
+        copy_path = self.state_file_path + suffix
+        if os.path.exists(copy_path):
+            return
+        try:
+            shutil.copy2(self.state_file_path, copy_path)
+            logger.info("Kept a copy of the old state file at %s", copy_path)
+        except OSError as exc:
+            logger.warning("Could not copy old state file to %s: %s", copy_path, exc)
+
+    def _quarantine_corrupt_file(self, error: Any) -> None:
+        """Move an invalid state file aside so it is never overwritten.
+
+        In dry-run the file is left in place (dry-run changes nothing on
+        disk); state then starts empty in memory only.
+        """
+        if self.dry_run:
+            logger.error("State file %s is invalid (%s); DRY RUN: leaving it in "
+                         "place and using empty in-memory state",
+                         self.state_file_path, error)
+            return
+        stamp = datetime.now().strftime("%Y%m%dT%H%M%S%f")
         quarantine_path = f"{self.state_file_path}.corrupt-{stamp}"
+        counter = 1
+        while os.path.exists(quarantine_path):
+            quarantine_path = f"{self.state_file_path}.corrupt-{stamp}-{counter}"
+            counter += 1
         try:
             os.replace(self.state_file_path, quarantine_path)
-            logger.error(
-                "State file was corrupt (%s); moved it to %s. A full re-sync will follow.",
-                error,
-                quarantine_path,
-            )
         except OSError as rename_error:
-            logger.error(
-                "State file was corrupt (%s) and could not be quarantined (%s); "
-                "starting with empty in-memory state",
-                error,
-                rename_error,
-            )
+            # Can't move it aside: refuse rather than overwrite it later.
+            raise StateLoadError(
+                f"State file {self.state_file_path} is invalid ({error}) and "
+                f"could not be moved aside ({rename_error})"
+            ) from rename_error
+        logger.error(
+            "State file was invalid (%s); moved it to %s. A full re-sync will follow.",
+            error,
+            quarantine_path,
+        )
 
     def save(self) -> None:
         """Atomically save state. In dry-run mode, never touch the state file."""
@@ -159,12 +267,13 @@ class StateManager:
                 state_file.flush()
                 os.fsync(state_file.fileno())
             os.replace(temporary_path, self.state_file_path)
-        except Exception:
+        except BaseException:
             try:
                 os.unlink(temporary_path)
             except OSError:
                 pass
             raise
+        _fsync_dir(state_dir)
 
     def get_last_sync_time(self) -> Optional[str]:
         return self._state.get("last_sync_time")
@@ -182,7 +291,22 @@ class StateManager:
     def reset_assets(self) -> None:
         """Forget all cached assets and the sync watermark (forces a full re-sync)."""
         self._state["asset_metadata"] = {}
+        self._state["pending"] = {}
         self._state["last_sync_time"] = None
+
+    # ----- retry queue -----
+    def get_pending(self) -> Dict[str, Dict[str, Any]]:
+        """Return a copy of {asset_id: {"reason", "path"}} to retry."""
+        return copy.deepcopy(self._state["pending"])
+
+    def set_pending(self, asset_id: str, reason: str,
+                    path: Optional[str] = None) -> None:
+        if reason not in _PENDING_REASONS:
+            raise ValueError(f"Unknown pending reason {reason!r}")
+        self._state["pending"][asset_id] = {"reason": reason, "path": path}
+
+    def clear_pending(self, asset_id: str) -> None:
+        self._state["pending"].pop(asset_id, None)
 
     def get_asset_metadata(self, asset_id: str) -> Optional[Dict[str, Any]]:
         return self._state["asset_metadata"].get(asset_id)
@@ -196,6 +320,7 @@ class StateManager:
 
     def remove_asset_metadata(self, asset_id: str) -> None:
         self._state["asset_metadata"].pop(asset_id, None)
+        self._state["pending"].pop(asset_id, None)
 
     def prune_assets(self, known_ids: Set[str]) -> int:
         """Remove cached IDs absent from a *complete* library inventory.
