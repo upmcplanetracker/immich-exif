@@ -27,7 +27,7 @@ Image: `ghcr.io/upmcplanetracker/immich-exif:latest` (`linux/amd64`, `linux/arm6
    mkdir -p ~/immich-exif/logs ~/immich-exif/state
    ```
 
-3. Mount your Immich upload and External Library folders read-write at the **same container paths as `immich-server`**, plus `./state` and `./logs`. Compose and Podman Quadlet examples are in [Volume Setup](docs/CONFIGURATION.md#volume-setup).
+3. Mount your Immich upload and External Library folders read-write at the **same container paths as `immich-server`**, plus `./state` and `./logs`. Use [`compose.yml`](compose.yml), or the rootless Podman Quadlet [`podman/immich-exif.container`](podman/immich-exif.container) (same settings). Details in [Volume Setup](docs/CONFIGURATION.md#volume-setup).
 
 4. Start with a dry run (`EXIF_DRY_RUN=1`), check the `[DRY RUN]` lines in the log, then set it to `0`:
 

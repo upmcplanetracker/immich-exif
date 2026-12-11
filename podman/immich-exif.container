@@ -1,0 +1,86 @@
+# Rootless Podman Quadlet for immich-exif. Mirrors ../compose.yml.
+#
+# Install (as the user that owns your photos, not root):
+#   mkdir -p ~/.config/containers/systemd ~/immich-exif/logs ~/immich-exif/state
+#   cp immich-exif.container ~/.config/containers/systemd/
+#   cp ../.env.example ~/immich-exif/.env && chmod 600 ~/immich-exif/.env
+#   $EDITOR ~/immich-exif/.env              # IMMICH_API_KEYS=...
+#   systemctl --user daemon-reload
+#   systemctl --user start immich-exif
+#   journalctl --user -u immich-exif -f
+# Keep it running after logout and across reboots:
+#   loginctl enable-linger "$USER"
+#
+# %h is your home directory. Edit the Volume= lines to match your library.
+
+[Unit]
+Description=immich-exif (write Immich metadata into photo files)
+Wants=network-online.target
+After=network-online.target
+# If Immich itself runs as Quadlets, start after it, e.g.:
+# After=immich-server.service
+
+[Container]
+ContainerName=immich-exif
+HostName=immich-exif
+Image=ghcr.io/upmcplanetracker/immich-exif:latest
+# Optional: let `podman auto-update` pull new :latest images.
+# AutoUpdate=registry
+
+# Container user 1000:1000 (the image's `app` user). keep-id maps YOUR host
+# UID/GID onto it, so files it writes stay owned by you. Without this,
+# container UID 1000 is a sub-UID on the host and writes fail with
+# "Permission denied". Needs Podman 4.3+.
+User=1000
+Group=1000
+UserNS=keep-id:uid=1000,gid=1000
+
+# Secrets (IMMICH_API_KEYS / IMMICH_API_KEY) live here, not in this file.
+EnvironmentFile=%h/immich-exif/.env
+Environment=TZ=America/New_York
+Environment=SYNC_INTERVAL=21600
+Environment=IMMICH_URL=http://immich-server:2283
+# Start with a dry run; set to 0 once the [DRY RUN] log lines look right.
+Environment=EXIF_DRY_RUN=1
+Environment=EXIF_KEEP_BACKUPS=1
+Environment=LOG_FILE=/app/logs/exif-writer.log
+Environment=LOG_LEVEL=INFO
+Environment=STATE_FILE=/app/state/sync_state.json
+Environment=LOG_TO_FILE=1
+# 1 also needs the face.read permission on every API key.
+Environment=ENCODE_FACES=0
+
+Volume=%h/immich-exif/logs:/app/logs:rw
+Volume=%h/immich-exif/state:/app/state:rw
+# Container paths must match the paths immich-server uses for these files.
+Volume=%h/Pictures:/usr/src/app/upload:rw
+Volume=/mnt/other-external-libs:/usr/src/app/external/other-external-libs:rw
+# SELinux hosts (Fedora/RHEL): append ,Z to each Volume= option list.
+
+# Must share a network with immich-server so IMMICH_URL resolves.
+# Immich started with podman compose: its network is usually immich_default.
+Network=immich_default
+# Immich run as Quadlets with an immich.network file: use that instead.
+# Network=immich.network
+
+Tmpfs=/tmp
+NoNewPrivileges=true
+DropCapability=ALL
+# Optional hardening: only the mounted folders and /tmp stay writable.
+# ReadOnly=true
+
+# Give an in-progress ExifTool write on a large video time to finish before
+# SIGKILL (Podman's default is 10 s). Same as StopTimeout=120 on Podman 5+;
+# PodmanArgs also works on Podman 4.x.
+PodmanArgs=--stop-timeout=120
+
+[Service]
+# Like compose's `restart: unless-stopped`: restart after crashes, but not
+# after `systemctl --user stop immich-exif`.
+Restart=always
+RestartSec=30
+# Longer than --stop-timeout so systemd doesn't kill podman first.
+TimeoutStopSec=150
+
+[Install]
+WantedBy=default.target

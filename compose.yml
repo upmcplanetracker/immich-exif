@@ -9,6 +9,9 @@
 #
 # Before the first start, create the host folders so they are owned by you
 # (not by root):  mkdir -p ~/immich-exif/logs ~/immich-exif/state
+#
+# Rootless Podman without compose: see podman/immich-exif.container, a Quadlet
+# with the same settings.
 
 services:
   immich-exif:
@@ -19,6 +22,9 @@ services:
     # down if you stop it yourself. (Podman: reboots also need
     # `systemctl --user enable podman-restart.service`.)
     restart: unless-stopped
+    # Let an in-progress ExifTool write (large videos) finish on stop instead
+    # of being killed after the default 10 s.
+    stop_grace_period: 2m
 
     # Must be the owner of your photo files on the host.
     user: "1000:1000"
@@ -34,10 +40,13 @@ services:
       # Set either name (or both) in .env: one key or a comma-separated list.
       IMMICH_API_KEYS: ${IMMICH_API_KEYS:-}
       IMMICH_API_KEY: ${IMMICH_API_KEY:-}
+      # On/off settings take 1/0, true/false, yes/no or on/off; anything
+      # else stops startup with an error.
       EXIF_DRY_RUN: "1"
       EXIF_KEEP_BACKUPS: "1"
       LOG_FILE: /app/logs/exif-writer.log
       LOG_LEVEL: "INFO"
+      # Base name; each Immich user gets sync_state.user-<user id>.json.
       STATE_FILE: /app/state/sync_state.json
       LOG_TO_FILE: "1"
       # Write recognised people's names to XMP:PersonInImage.

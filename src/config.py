@@ -4,9 +4,37 @@
 # Required: IMMICH_URL and at least one key in IMMICH_API_KEYS and/or
 # IMMICH_API_KEY (the two names are interchangeable; keys from both are merged).
 # Optional: PATH_MAPPINGS (comma/newline-separated 'immich_prefix=local_prefix' pairs).
+# On/off settings (EXIF_DRY_RUN, EXIF_KEEP_BACKUPS, ENCODE_FACES, LOG_TO_FILE)
+# accept 1/0, true/false, yes/no, on/off; anything else stops startup.
 import os
 import re
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+
+_TRUE = {'1', 'true', 'yes', 'on'}
+_FALSE = {'0', 'false', 'no', 'off'}
+
+
+def parse_bool(name: str, raw: Optional[str], default: bool) -> bool:
+    """Parse an on/off setting strictly.
+
+    Unset or empty gives *default*. Anything other than 1/0, true/false,
+    yes/no or on/off raises ValueError: a typo such as EXIF_DRY_RUN=fasle
+    must stop startup rather than silently pick a mode.
+    """
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in _TRUE:
+        return True
+    if value in _FALSE:
+        return False
+    raise ValueError(
+        f"{name} must be 1/0, true/false, yes/no or on/off, got {raw!r}")
+
+
+def env_bool(name: str, default: bool) -> bool:
+    """parse_bool() applied to the environment variable *name*."""
+    return parse_bool(name, os.environ.get(name), default)
 
 
 def _parse_keys(raw: str) -> List[str]:
@@ -72,9 +100,15 @@ class Config:
             'sync': {
                 'interval': self._int_env('SYNC_INTERVAL', 900),
             },
+            'writer': {
+                'dry_run': env_bool('EXIF_DRY_RUN', False),
+                'keep_backups': env_bool('EXIF_KEEP_BACKUPS', True),
+                'encode_faces': env_bool('ENCODE_FACES', False),
+            },
             'logging': {
-                'level': (os.environ.get('LOG_LEVEL') or 'INFO').upper(),
+                'level': (os.environ.get('LOG_LEVEL') or 'INFO').strip().upper(),
                 'file': os.environ.get('LOG_FILE') or '/app/logs/exif-writer.log',
+                'to_file': env_bool('LOG_TO_FILE', True),
             },
             'state': {
                 'file': os.environ.get('STATE_FILE') or '/app/state/sync_state.json',
@@ -150,6 +184,22 @@ class Config:
     @property
     def sync_interval(self) -> int:
         return self._config['sync']['interval']
+
+    @property
+    def dry_run(self) -> bool:
+        return self._config['writer']['dry_run']
+
+    @property
+    def keep_backups(self) -> bool:
+        return self._config['writer']['keep_backups']
+
+    @property
+    def encode_faces(self) -> bool:
+        return self._config['writer']['encode_faces']
+
+    @property
+    def log_to_file(self) -> bool:
+        return self._config['logging']['to_file']
 
     @property
     def log_level(self) -> str:

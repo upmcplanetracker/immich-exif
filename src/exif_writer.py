@@ -14,6 +14,10 @@
 #   * Non-.webp files containing RIFF/WebP data are skipped with a warning.
 #   * Format mismatches or corrupt file headers rejected by ExifTool are
 #     reported as skipped-unwriteable so they do not stall sync progress.
+#   * A pass that ExifTool reports as "unchanged" (the values were already
+#     there) counts as done; the next pass still runs.
+#   * If the current keywords/names cannot be read from the file, the write
+#     fails (and is retried) instead of guessing; adds are idempotent.
 #   * Immich's stored checksum is never touched. It must keep matching the
 #     file as uploaded, or phone apps stop recognising the photo as backed up
 #     and upload it again (see README, "Why Immich's checksum is left alone").
@@ -24,11 +28,13 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from exiftool import ExifToolHelper
 
+from .config import env_bool as _env_bool
 from .face_fetcher import face_names
 
 
@@ -86,11 +92,61 @@ VIDEO_EXTENSIONS = {
 
 HEIC_FAMILY_EXTENSIONS = {'.heic', '.heif', '.hif'}
 
-def _env_bool(name: str, default: bool) -> bool:
-    v = os.environ.get(name)
-    if v is None:
-        return default
-    return v.strip().lower() not in {'0', 'false', 'no', 'off', ''}
+# ExifTool writes to '<file>_exiftool_tmp' and refuses to start if one is
+# already there. One older than this was left by a killed run.
+STALE_EXIFTOOL_TMP_SECONDS = 600
+
+
+class KeywordReadError(Exception):
+    """The current list-tag values could not be read from a file."""
+
+
+def _fsync_file(path: str) -> None:
+    """Flush *path*'s data to disk. Raises OSError on failure."""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: str) -> None:
+    """Flush a directory entry change (rename) to disk; best effort."""
+    try:
+        fd = os.open(path or '.', os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _atomic_copy(src: str, dst: str) -> None:
+    """Copy *src* to *dst* so *dst* is either absent or complete.
+
+    A plain copy interrupted part-way leaves a truncated *dst*; for the
+    ``_original`` backup that truncated file would then be kept forever as
+    "the original".
+    """
+    directory = os.path.dirname(dst) or '.'
+    fd, tmp = tempfile.mkstemp(
+        prefix='.' + os.path.basename(dst) + '.', suffix='.part', dir=directory)
+    os.close(fd)
+    try:
+        shutil.copy2(src, tmp)
+        _fsync_file(tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(directory)
+
 
 
 class ExifWriter:
@@ -272,7 +328,14 @@ class ExifWriter:
         is_video_file = self.is_video(file_path)
         previous = previous_metadata or {}
 
-        params = self._build_params(file_path, metadata, previous, is_video_file)
+        try:
+            params = self._build_params(
+                file_path, metadata, previous, is_video_file)
+        except KeywordReadError as e:
+            # Without the file's current values, adds could duplicate and
+            # removals would be skipped. Fail so the asset is retried.
+            logger.error("Not writing %s: %s", file_path, e)
+            return False
         tag_dict = self._build_tag_dict(metadata, previous, is_video_file)
 
         if not params and not tag_dict:
@@ -297,6 +360,9 @@ class ExifWriter:
                 file_path, params, tag_dict
             )
 
+        if not self._clear_stale_exiftool_tmp(file_path):
+            return False
+
         ok = self._perform_write_passes(
             file_path, params, tag_dict, force_overwrite=not self._keep_backups
         )
@@ -304,6 +370,50 @@ class ExifWriter:
         # file may have changed even when ok is False.
         self.last_write_modified_file = self._last_passes_modified
         return ok
+
+    @staticmethod
+    def _clear_stale_exiftool_tmp(file_path: str) -> bool:
+        """Remove a '<file>_exiftool_tmp' left behind by a killed run.
+
+        ExifTool refuses to write while that file exists, so a leftover one
+        would fail every retry. A recent one may belong to a write still in
+        progress elsewhere and is left alone (the write fails and is retried).
+
+        Returns:
+            True if the write can go ahead.
+        """
+        tmp_path = file_path + '_exiftool_tmp'
+        try:
+            age = time.time() - os.path.getmtime(tmp_path)
+        except FileNotFoundError:
+            return True
+        except OSError as e:
+            logger.error("Could not inspect %s: %s", tmp_path, e)
+            return False
+        if age < STALE_EXIFTOOL_TMP_SECONDS:
+            logger.error(
+                "ExifTool temp file %s is only %.0fs old; another write may be "
+                "in progress. Will retry next run.", tmp_path, age)
+            return False
+        try:
+            os.unlink(tmp_path)
+        except OSError as e:
+            logger.error("Could not remove stale %s: %s", tmp_path, e)
+            return False
+        logger.warning("Removed stale ExifTool temp file from an interrupted "
+                       "run: %s", tmp_path)
+        return True
+
+    @staticmethod
+    def _staging_path(file_path: str) -> str:
+        """Fixed hidden .jpg name next to *file_path* for staged writes.
+
+        Fixed rather than random so a copy orphaned by a killed run is
+        replaced on the retry instead of piling up in the library (where an
+        External Library scan could import it as a new photo).
+        """
+        directory, name = os.path.split(file_path)
+        return os.path.join(directory, f'.{name}.immich-exif-staging.jpg')
 
     def _write_jpeg_with_extension_override(
         self,
@@ -315,10 +425,12 @@ class ExifWriter:
         temp_path: Optional[str] = None
 
         try:
-            fd, temp_path = tempfile.mkstemp(
-                prefix='.immich-exif-', suffix='.jpg', dir=directory
-            )
-            os.close(fd)
+            temp_path = self._staging_path(file_path)
+            # ExifTool's own temp for the staging copy, if a run was killed.
+            for leftover in (temp_path, temp_path + '_exiftool_tmp'):
+                if os.path.lexists(leftover):
+                    logger.warning("Removing leftover staging file %s", leftover)
+                    os.unlink(leftover)
 
             shutil.copy2(file_path, temp_path)
 
@@ -346,11 +458,15 @@ class ExifWriter:
                 if os.path.exists(backup_path):
                     logger.debug("Keeping existing backup: %s", backup_path)
                 else:
-                    shutil.copy2(file_path, backup_path)
+                    _atomic_copy(file_path, backup_path)
                     logger.info("Original file backup created: %s", backup_path)
 
+            # Flush the new bytes before the rename so a power cut can't
+            # leave an empty file under the original name.
+            _fsync_file(temp_path)
             os.replace(temp_path, file_path)
             temp_path = None
+            _fsync_dir(directory)
             self.last_write_modified_file = True
             logger.info(
                 "JPEG metadata write committed; original filename preserved: %s",
@@ -419,14 +535,13 @@ class ExifWriter:
             else:
                 stderr_val = getattr(self._get_et(), '_last_stderr', None)
                 if self._is_unchanged_without_error(result, stderr_val):
-                    self.last_write_skipped_format = True
-                    logger.warning(
-                        "Skipping file left unchanged by ExifTool %s: %s",
-                        file_path,
-                        str(result).strip(),
-                    )
-                    return False
-                if self._is_failure(result):
+                    # The values were already in the file (e.g. clearing a
+                    # tag that is absent, or a retry after an interrupted
+                    # run). This pass is done; the description pass must
+                    # still run.
+                    logger.debug("ExifTool left %s unchanged (values already "
+                                 "present)", file_path)
+                elif self._is_failure(result):
                     if self._is_format_or_structure_rejection(stderr_val):
                         self.last_write_skipped_format = True
                         logger.warning(
@@ -469,15 +584,9 @@ class ExifWriter:
                     result = self._get_et().execute(*cli_params)
                     stderr_val = getattr(self._get_et(), '_last_stderr', None)
                     if self._is_unchanged_without_error(result, stderr_val):
-                        self.last_write_skipped_format = True
-                        logger.warning(
-                            "Skipping file left unchanged by ExifTool on "
-                            "description write %s: %s",
-                            file_path,
-                            str(result).strip(),
-                        )
-                        return False
-                    if self._is_failure(result):
+                        logger.debug("ExifTool left %s unchanged on description "
+                                     "write (already present)", file_path)
+                    elif self._is_failure(result):
                         if self._is_format_or_structure_rejection(stderr_val):
                             self.last_write_skipped_format = True
                             logger.warning(
@@ -643,6 +752,9 @@ class ExifWriter:
         Only values that are BOTH on disk AND in *prev* (what immich-exif
         wrote last time) are removed; values added by other tools stay.
         Values already on disk are not added again.
+
+        Raises:
+            KeywordReadError: the file's current values could not be read.
         """
         existing = self._read_keywords(file_path, tag)
 
@@ -662,6 +774,10 @@ class ExifWriter:
         for kw in to_add:
             clean_kw = self._sanitize_arg_value(kw)
             if clean_kw:
+                # '-=' then '+=' is ExifTool's idiom for "add unless already
+                # present", so a value is never stored twice even if the
+                # file changed after it was read.
+                params.append(f'-{tag}-={clean_kw}')
                 params.append(f'-{tag}+={clean_kw}')
         return params
 
@@ -673,10 +789,11 @@ class ExifWriter:
         try:
             result = self._get_et().get_tags(file_path, tags=tags_to_read)
         except Exception as e:
-            logger.warning("Could not read %s from %s: %s", tag, file_path, e)
-            return []
-        if not result:
-            return []
+            raise KeywordReadError(
+                f"could not read {tag} from the file: {e}") from e
+        if not result or not isinstance(result[0], dict):
+            raise KeywordReadError(
+                f"ExifTool returned no tag data for {tag}: {result!r}")
         row = result[0]
 
         candidates = tags_to_read + [t.split(':', 1)[-1] for t in tags_to_read]

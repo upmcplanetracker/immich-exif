@@ -64,7 +64,7 @@ Provides direct read/write access to the original media files on disk — both I
 
 | Feature | What it does |
 |---|---|
-| Incremental sync | Only touches changed assets |
+| Incremental sync | Only touches changed assets; failed or missing-file assets are queued and retried individually |
 | Multi-user / multi-account | One API key per user, with isolated state per account |
 | Upload and External Library support | Zero config when container paths match `immich-server` |
 | Per-file diff | Only writes tags that actually changed |
@@ -73,8 +73,8 @@ Provides direct read/write access to the original media files on disk — both I
 | Date conversion | ISO 8601 → EXIF dates in the photo's own time zone (local time + `OffsetTime*`; videos in UTC per the QuickTime spec); refuses garbage dates |
 | JPEG-in-HEIC detection | Atomic staged writes |
 | Dry-run and backup modes | Safe first runs |
-| Atomic state writes | Corrupt state is quarantined, not discarded |
-| Graceful shutdown | Clean SIGTERM/SIGINT handling via `tini` |
+| Atomic state writes | Corrupt state is quarantined, not discarded; an unreadable state file is never overwritten |
+| Graceful shutdown | Clean SIGTERM/SIGINT handling via `tini`; a 2-minute stop timeout lets a large write finish |
 | Leaves Immich's checksums alone | Never changes Immich's stored checksum, so phones don't re-upload edited photos (but see [The checksum problem](#checksums)) |
 | Optional face names | Writes recognised people to `XMP:PersonInImage` when `ENCODE_FACES=1` |
 | Non-destructive face names | Never removes names added by other tools; a failed face lookup never erases names |
@@ -87,7 +87,7 @@ Provides direct read/write access to the original media files on disk — both I
 - A running Immich instance with one or more API keys from **User Settings → API Keys**. You likely only need `asset.read`, `album.read` and `user.read` permissions, plus `face.read` if you enable `ENCODE_FACES`. `user.read` is required: it identifies which Immich user owns the key, so each key only writes that user's own files (and the logs show the account's name). An account whose key lacks it is skipped with an error. Open an issue if you discover otherwise.
 - The Immich upload directory and any External Library directories bind-mounted into the container with read/write access.
 - Network access from the container to `immich-server` (API) — normally by sharing Immich's container network.
-- ExifTool ≥ 12.57 (tested through 13.68 — the provided Dockerfile downloads the newest release at build time).
+- ExifTool ≥ 12.57. The provided Dockerfile installs the release pinned in `EXIFTOOL_VERSION` (see [ExifTool version](#exiftool-version)).
 - Python 3.10 or newer when running outside Docker (the image uses Python 3.15).
 
 ## Quick Start
@@ -167,25 +167,17 @@ networks:
 
 If you paste this service into Immich's own compose file instead, delete both `networks:` blocks — it already shares Immich's network.
 
-**Podman Quadlet (.container)**
+**Podman Quadlet (rootless)**
 
-```ini
-[Container]
-Image=ghcr.io/upmcplanetracker/immich-exif:latest
-Network=immich.network
-User=1000
-# Rootless Podman: map your host UID into the container so writes to your photos work
-UserNS=keep-id
-ReadOnly=true
-Tmpfs=/tmp
-NoNewPrivileges=true
-DropCapability=ALL
-Volume=%h/Pictures:/usr/src/app/upload:rw
-Volume=/mnt/external_pictures:/usr/src/app/external/external_pictures:rw
-Volume=/mnt/external_videos:/usr/src/app/external/external_videos:rw
-Volume=%h/immich-exif/state:/app/state:rw
-Volume=%h/immich-exif/logs:/app/logs:rw
-```
+[`podman/immich-exif.container`](../podman/immich-exif.container) has the same settings as `compose.yml`, with install steps at the top. The parts that differ from compose:
+
+| Quadlet | Why |
+|---|---|
+| `UserNS=keep-id:uid=1000,gid=1000` | Maps your host user onto the image's UID 1000, so writes to your photos work and stay owned by you |
+| `EnvironmentFile=%h/immich-exif/.env` | API keys stay out of the unit file |
+| `Network=immich_default` (or `immich.network`) | Joins Immich's network; use the `.network` unit name if Immich itself runs as Quadlets |
+| `PodmanArgs=--stop-timeout=120`, `TimeoutStopSec=150` | Same as compose's `stop_grace_period: 2m` (works on Podman 4.x and 5.x) |
+| `Restart=always` | Same as compose's `restart: unless-stopped` |
 
 **Never** mount multiple different host volumes to the same container target path. Give each volume its own non-overlapping path.
 
@@ -238,7 +230,7 @@ docker compose up -d --force-recreate
 
 ## Configuration — Core Variables
 
-All configuration is via environment variables or a `.env` file. Real environment variables always override `.env`. Startup fails fast with a clear `ValueError` if a required variable is missing, a key is still the placeholder `YOUR_API_KEY_HERE`, `PATH_MAPPINGS` contains a malformed entry, `SYNC_INTERVAL` is not a positive integer, or `LOG_LEVEL` is unknown.
+All configuration is via environment variables or a `.env` file. Real environment variables always override `.env`. Startup fails fast with a clear `ValueError` (and exit code 1) if a required variable is missing, a key is still the placeholder `YOUR_API_KEY_HERE`, `PATH_MAPPINGS` contains a malformed entry, `SYNC_INTERVAL` is not a positive integer, `LOG_LEVEL` is unknown, or an on/off setting has a value other than `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off` (an empty value means the default).
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -248,9 +240,9 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `PATH_MAPPINGS` | No | — | Comma- or newline-separated `immich_prefix=local_prefix` pairs. Not needed if mount paths match `immich-server`. |
 | `SYNC_INTERVAL` | No | `900` | Seconds between sync cycles. `900` = 15 minutes. |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
-| `LOG_FILE` | No | `/app/logs/exif-writer.log` | Log file path. Logs grow indefinitely — delete as needed. |
+| `LOG_FILE` | No | `/app/logs/exif-writer.log` | Log file path. Rotated at 10 MB, keeping 5 old files (`.1` … `.5`). |
 | `LOG_TO_FILE` | No | `1` | If `1`, writes logs to `LOG_FILE` and the console. If `0`, console only; no log directory required. |
-| `STATE_FILE` | No | `/app/state/sync_state.json` | Base path for sync state. Additional accounts write to `<name>.account-2.json`, `.account-3.json`, etc. |
+| `STATE_FILE` | No | `/app/state/sync_state.json` | Base path for sync state. Each Immich user gets its own file, `<name>.user-<user id>.json` (e.g. `sync_state.user-1a2b….json`). See [Multi-User Sync](#multi-user-sync). |
 | `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files and state are left untouched. |
 | `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, ExifTool saves a `<file>_original` sibling before each edit. Set `0` only after you trust the tool. |
 | `ENCODE_FACES` | No | `0` | If `1`, fetches faces from Immich and writes the names of recognised people to `XMP:PersonInImage`. Face boxes are not written. The API key needs the `face.read` permission. See [Face Data](#face-data). |
@@ -271,8 +263,8 @@ IMMICH_API_KEYS=key_user1,key_user2
 
 - **Independent account sync** — each key is a distinct Immich user identity; a full incremental sync runs for each account in sequence every cycle.
 - **Owner-scoped writes** — each key only writes files owned by its own Immich user. Immich's search also returns a partner's photos when partner sharing has *Show in timeline* on, and shared albums contain other users' photos; those are skipped (the run summary counts them under *Skipped (owned by another user)*). Your own photos in someone else's shared album still get that album's name as a keyword. To cover a partner's library, add their own API key.
-- **Per-account state isolation** — Account 1 uses `STATE_FILE`; subsequent accounts write to `sync_state.account-2.json`, `.account-3.json`, etc. Each state file records which Immich user it belongs to; if keys are reordered so a state file now maps to a different user, its cache is cleared and that account does a full re-sync. Keep the key order stable to avoid this.
-- **Fault isolation** — if one account errors, it is logged and skipped; remaining accounts sync normally.
+- **Per-user state files** — each account's state is `sync_state.user-<Immich user id>.json`, so reordering, adding or removing keys never mixes up state. State files from older versions (`sync_state.json`, `sync_state.account-N.json`) are renamed to the new name on first start; the file is matched by the user it records, or by position if it predates owner tracking. Rolling back to an older image after that makes it start a full re-sync.
+- **Fault isolation** — if one account errors (including a key without `user.read`, or a state file that can't be read), it is logged and skipped; remaining accounts sync normally.
 - **Transient retries** — 5xx and connection errors retry with exponential backoff and jitter.
 
 Whitespace around keys is trimmed. Newlines are accepted as separators in addition to commas.
@@ -306,24 +298,25 @@ How names are handled:
 
 ### Forcing a full scan
 
-Each account's state file records when it last synced, and later runs only check assets changed since then. To recheck everything, clear that time in each account's state file and restart:
+Each account's state file records when it last synced, and later runs only check assets changed since then. To recheck everything, stop the container (so it doesn't save over your edit), clear that time in each account's state file, and start it again:
 
 ```bash
 cd ~/immich-exif/state
-for f in sync_state.json sync_state.account-*.json; do
+for f in sync_state*.json; do
   [ -f "$f" ] || continue
   python3 -c "
-import json, sys
+import json, os, sys
 p = sys.argv[1]; s = json.load(open(p)); s['last_sync_time'] = None
-json.dump(s, open(p, 'w'), indent=2); print(p, 'cleared')" "$f"
+with open(p + '.tmp', 'w') as fh: json.dump(s, fh, indent=2)
+os.replace(p + '.tmp', p); print(p, 'cleared')" "$f"
 done
 ```
 
-Then restart the container. A full scan makes one API call per asset (two with `ENCODE_FACES=1`), so it takes a while on a large library; unchanged assets are not rewritten.
+Then start the container. A full scan makes one API call per asset (two with `ENCODE_FACES=1`), so it takes a while on a large library; unchanged assets are not rewritten.
 
 ## Safety — Dry Run
 
-Set `EXIF_DRY_RUN=1` and every intended ExifTool command is logged at `INFO` with a `[DRY RUN]` prefix. Media files are not modified, asset metadata is not committed to the sync cache, the sync timestamp is not advanced, and the state file is not saved. You can inspect the output, disable dry-run, and re-run without losing any work.
+Set `EXIF_DRY_RUN=1` and every intended ExifTool command is logged at `INFO` with a `[DRY RUN]` prefix. Media files are not modified, asset metadata is not committed to the sync cache, the sync timestamp is not advanced, and the state file is not saved, renamed or moved aside (even if it is corrupt). You can inspect the output, disable dry-run, and re-run without losing any work.
 
 ## Safety — Backups
 
@@ -357,10 +350,14 @@ Keyword writes are surgical, not destructive:
 
 ## Safety — State & Error Handling
 
+- **Retry queue.** An asset that fails (ExifTool error, API error), whose file is missing, or that wasn't reached before a stop is recorded in its account's state file and retried on the next run. Successful work is kept; only the unfinished assets are redone.
+- **Sync timestamp.** After every run whose asset search completed, the timestamp moves forward, even if some assets failed (they are in the retry queue). It is taken from the Immich server's clock (the HTTP `Date` header), or the container's clock if that is earlier, minus a 2-minute overlap. A container clock running ahead of the server therefore can't skip updates; a difference of more than a minute is logged as a warning.
+- **Missing files.** "File missing" is not counted as an error. The asset is rechecked on later runs with a local file check only (no API call), and fully processed as soon as the file appears or the asset changes in Immich.
+- **Incomplete or odd API data aborts the run instead of guessing:** an album that can't be read, a search page with an invalid `nextPage`, a search result without `ownerId`, or an asset response that is empty or for a different asset. Untitled albums are skipped (they have no name to write).
 - The sync engine does not prune cached assets from an incremental search, since that search is not a complete inventory.
-- The sync timestamp is not advanced when a run is interrupted or any asset fails — those assets are retried on the next cycle.
-- If Immich returns an error reading any album, the album-map scan aborts the sync entirely rather than continuing with incomplete data.
-- Corrupt state files are renamed to `sync_state.json.corrupt-<timestamp>` and logged at `ERROR`.
+- **State files.** Written atomically (temp file, fsync, rename). A state file that can't be *read* (permissions, I/O error) skips that account rather than starting empty and overwriting it. One that reads but isn't valid state is renamed to `sync_state….json.corrupt-<timestamp>` and logged at `ERROR`; single malformed entries are dropped and rechecked. When an older schema is reset, a copy is kept as `….json.v<N>.bak`.
+- **Interrupted writes.** A leftover `<file>_exiftool_tmp` older than 10 minutes (from a killed run) is removed so the retry can write. JPEG-in-HEIC files are staged under a fixed hidden name (`.<name>.immich-exif-staging.jpg`) that the retry replaces, and their `_original` backup is written atomically, so a crash never leaves a truncated backup.
+- **Existing keywords and names are read before writing.** If that read fails, the asset is not written and is retried; adds use ExifTool's `-TAG-=value -TAG+=value` form, so a value is never stored twice.
 
 ## Safety — Container Hardening
 
@@ -373,6 +370,7 @@ The image and example compose file are set up to need as little privilege as pos
 | `no-new-privileges:true` | Child processes cannot gain privileges |
 | `read_only: true` + `tmpfs: /tmp` | Root filesystem is immutable; only the mounted folders and `/tmp` are writable |
 | `tini` as entrypoint | Clean signal handling; no orphaned ExifTool processes |
+| `stop_grace_period: 2m` / `--stop-timeout=120` | A write in progress (large videos) finishes before the container is killed |
 
 If something fails with "Read-only file system", remove `read_only: true` and open an issue with the path it complained about.
 
@@ -562,7 +560,7 @@ exiftool -diff photo.jpg photo.jpg_original
 
 ### Assets log "File missing"
 
-The `WARNING` line shows both `originalPath` (inside `immich-server`) and `resolved` (inside `immich-exif`). Compare them:
+The `WARNING` line shows both `originalPath` (inside `immich-server`) and `resolved` (inside `immich-exif`). These assets are queued and rechecked every run (a local file check, no API call), and are not counted as errors. If you left a library out on purpose (for example the upload library, see [Upload library vs External Libraries](#upload-vs-external)), that is expected. Otherwise compare the two paths:
 
 1. **Missing volume mount** — every upload and external library volume in `immich-server` must also be mounted read/write in `immich-exif`.
 2. **Mismatched container paths** — update the mount target so it matches `originalPath`, or add a `PATH_MAPPINGS` rule.
@@ -624,13 +622,25 @@ Removing the empty block (`exiftool -XMP-mwg-rs:RegionInfo= file.jpg`) fixes the
 
 Check `ENCODE_FACES=1` and the `face.read` permission first. Photos synced before faces were enabled, or whose people you named in Immich afterwards, need a [full scan](#full-scan).
 
+### Startup fails with "must be 1/0, true/false, yes/no or on/off"
+
+An on/off setting (`EXIF_DRY_RUN`, `EXIF_KEEP_BACKUPS`, `ENCODE_FACES`, `LOG_TO_FILE`) has a value that isn't one of those. Older versions guessed; now startup stops so a typo can't silently turn dry-run or backups off.
+
+### "Could not read state file … Skipping this account"
+
+The state file exists but couldn't be read, usually because of its owner or permissions (`ls -ln ~/immich-exif/state`; it must be readable by UID 1000, or by you with `keep-id`). The account is skipped instead of starting empty and saving over it.
+
+### "Container clock differs from the Immich server"
+
+The two hosts' clocks disagree by more than a minute. Syncing still works (the earlier clock is used), but fix NTP on both.
+
 ### Logs show [DRY RUN] but you didn't set EXIF_DRY_RUN
 
 Check your shell environment, `docker-compose.yml` `environment:` block, or Quadlet unit for a stale `EXIF_DRY_RUN=1`. Run `printenv | grep EXIF` to see what's in scope.
 
 ### Container takes a long time to shut down
 
-With `tini` in the Dockerfile, SIGTERM should flush in-flight work and exit within a few seconds. If it takes longer than ~10 seconds, the image was probably built without `tini`. Without it, Python's SIGTERM handler still fires, but ExifTool child processes can be orphaned.
+On SIGTERM the current asset finishes, the rest are queued for the next run, and state is saved, usually within seconds. A single large video can take longer, which is why the example compose file and Quadlet allow 2 minutes before the container is killed. If shutdown always takes about 10 seconds and progress is lost, your stop timeout is still the default 10 s. If it hangs, the image was probably built without `tini`.
 
 ## Building the Image
 
@@ -653,7 +663,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t immich-exif .
 | `PYTHON_IMAGE` | `python:3.15-slim` | Base image for both build stages |
 | `APP_UID` | `1000` | UID of the unprivileged `app` user |
 | `APP_GID` | `1000` | GID of the unprivileged `app` group |
-| `EXIFTOOL_VERSION` | pinned, e.g. `13.65` | ExifTool release to install |
+| `EXIFTOOL_VERSION` | pinned in the `Dockerfile` | ExifTool release to install |
 | `EXIFTOOL_SHA256` | checksum of that release | SHA-256 of `Image-ExifTool-<version>.tar.gz`; the build fails if the download doesn't match |
 
 ### ExifTool version
@@ -672,12 +682,12 @@ docker run --rm <your-image> exiftool -ver
 
 ### Publishing (GitHub Actions)
 
-The workflow **Build and Publish Immich EXIF** is manual only: **Actions → Build and Publish Immich EXIF → Run workflow**.
+The workflow **Build and Publish Immich EXIF** runs when a `vX.Y.Z` tag is pushed (for example by publishing a GitHub release), and can be run by hand from **Actions → Build and Publish Immich EXIF → Run workflow**.
 
-| Run it on | Tags published |
+| Trigger | Tags published |
 |---|---|
-| Default branch | `latest` |
-| A `v*` tag (e.g. `v1.2.3`) | `1.2.3` and `1.2` |
+| A `vX.Y.Z` tag (pushed, or picked when running by hand) | `X.Y.Z`, `X.Y` and `latest` |
+| Run by hand on the default branch | `latest` |
 
 Both are built for `linux/amd64` and `linux/arm64` and pushed to `ghcr.io/<owner>/<repo>`.
 
