@@ -46,3 +46,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 - [The checksum problem](docs/CONFIGURATION.md#checksums), [recovering from the upload loop](docs/CONFIGURATION.md#recovering) and [stopping immich-exif](docs/CONFIGURATION.md#stopping)
 - [Troubleshooting](docs/CONFIGURATION.md#troubleshooting)
 - [Building the image](docs/CONFIGURATION.md#building-the-image) and [running locally](docs/CONFIGURATION.md#running-locally-without-docker)
+
+## Hobby project
+
+I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this fork. No thanks needed: I'm not doing this for attention.
