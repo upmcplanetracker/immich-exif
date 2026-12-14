@@ -251,6 +251,8 @@ All configuration is via environment variables or a `.env` file. Real environmen
 
 † At least one key is required, in `IMMICH_API_KEYS`, `IMMICH_API_KEY`, or both. The two names are interchangeable: if both are set, their keys are combined (`IMMICH_API_KEYS` first) and duplicates are ignored.
 
+**Heartbeat.** After an hour with nothing logged, an `INFO` line reports that the service is still active, with the date and time, and either the next run time and time left or the number of the cycle in progress. `LOG_LEVEL=WARNING` or higher hides it.
+
 **Network access.** The `immich-exif` container must be able to reach `immich-server`. In a Quadlet setup, add `Network=immich.network` (or whatever your shared network is named) to the `[Container]` section. In compose, join Immich's network as shown in [Volume Setup](#volume-setup).
 
 ## Multi-User Sync

@@ -9,11 +9,11 @@ import sys
 import threading
 import time
 import traceback
-from datetime import datetime, timedelta
 from typing import List, Mapping, Optional
 
 from .config import Config
 from .exif_writer import ExifWriter
+from .heartbeat import Heartbeat, format_time
 from .immich_client import ImmichApiClient
 from .state_manager import StateLoadError, StateManager
 from .sync_engine import SyncEngine
@@ -185,6 +185,7 @@ def main() -> int:
     """Run the sync loop. Returns the process exit code (1 on fatal error)."""
     logger = None
     exif_writer = None
+    heartbeat = None
     exit_code = 0
     stop_event = threading.Event()
 
@@ -230,12 +231,15 @@ def main() -> int:
             encode_faces=config.encode_faces,
         )
         run_number = 0
+        heartbeat = Heartbeat()
+        heartbeat.start()
 
         while not stop_event.is_set():
             run_number += 1
             cycle_start = time.time()
             cycle_processed = 0
             cycle_errors = 0
+            heartbeat.running(run_number)
 
             logger.info("-" * 60)
             logger.info(
@@ -386,11 +390,9 @@ def main() -> int:
 
             if stop_event.is_set():
                 break
-            next_time = datetime.now() + timedelta(seconds=config.sync_interval)
-            logger.info(
-                "Next full account cycle at %s",
-                next_time.strftime('%Y-%m-%d %H:%M:%S'),
-            )
+            next_run = time.time() + config.sync_interval
+            heartbeat.waiting(next_run)
+            logger.info("Next full account cycle at %s", format_time(next_run))
             stop_event.wait(config.sync_interval)
 
     except Exception as exc:
@@ -403,6 +405,8 @@ def main() -> int:
             print(f"Fatal error during startup: {exc}", file=sys.stderr)
             traceback.print_exc()
     finally:
+        if heartbeat is not None:
+            heartbeat.stop()
         if exif_writer is not None:
             try:
                 exif_writer.close()
