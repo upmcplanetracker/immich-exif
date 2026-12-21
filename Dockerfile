@@ -18,8 +18,8 @@ FROM ${PYTHON_IMAGE} AS exiftool
 # ExifTool" workflow (.github/workflows/update-exiftool.yml), which opens a
 # PR when a new release appears. Keep both lines in this exact form; that
 # workflow edits them with sed.
-ARG EXIFTOOL_VERSION=13.68
-ARG EXIFTOOL_SHA256=5924f8d1c12f1ac2327eaa0fc59516506d3ae14fdaf5e691b025a0946c2453ef
+ARG EXIFTOOL_VERSION=13.69
+ARG EXIFTOOL_SHA256=6426f72d4c1e4f5893f0d00da7b4131512c31722bed07fc15f189f50b2c9af36
 
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
