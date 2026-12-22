@@ -44,9 +44,13 @@ services:
       # else stops startup with an error.
       EXIF_DRY_RUN: "1"
       EXIF_KEEP_BACKUPS: "1"
+      # "1" writes <file>.xmp next to each file and never edits the originals.
+      XMP_SIDECAR: "0"
+      # Recheck every asset this often (seconds); "0" is never.
+      FULL_SCAN_INTERVAL: "604800"
       LOG_FILE: /app/logs/exif-writer.log
       LOG_LEVEL: "INFO"
-      # Base name; each Immich user gets sync_state.user-<user id>.json.
+      # Base name; each Immich user gets sync_state.user-<user id>.sqlite3.
       STATE_FILE: /app/state/sync_state.json
       LOG_TO_FILE: "1"
       # Write recognised people's names to XMP:PersonInImage.

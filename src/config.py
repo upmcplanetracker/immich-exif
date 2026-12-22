@@ -4,10 +4,11 @@
 # Required: IMMICH_URL and at least one key in IMMICH_API_KEYS and/or
 # IMMICH_API_KEY (the two names are interchangeable; keys from both are merged).
 # Optional: PATH_MAPPINGS (comma/newline-separated 'immich_prefix=local_prefix' pairs).
-# On/off settings (EXIF_DRY_RUN, EXIF_KEEP_BACKUPS, ENCODE_FACES, LOG_TO_FILE)
-# accept 1/0, true/false, yes/no, on/off; anything else stops startup.
+# On/off settings (EXIF_DRY_RUN, EXIF_KEEP_BACKUPS, ENCODE_FACES, XMP_SIDECAR,
+# LOG_TO_FILE) accept 1/0, true/false, yes/no, on/off; anything else stops startup.
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 _TRUE = {'1', 'true', 'yes', 'on'}
@@ -81,8 +82,10 @@ class Config:
         try:
             from dotenv import load_dotenv
         except ImportError:
-            # Running in a container with env vars already set; dotenv is optional.
-            return
+            # Ignoring the file could turn off the dry-run it asks for.
+            raise ValueError(
+                f"{path} exists but python-dotenv is not installed, so it can't "
+                "be read") from None
         # override=False so real environment always wins over .env
         load_dotenv(path, override=False)
 
@@ -99,11 +102,13 @@ class Config:
             },
             'sync': {
                 'interval': self._int_env('SYNC_INTERVAL', 900),
+                'full_scan_interval': self._int_env('FULL_SCAN_INTERVAL', 604800),
             },
             'writer': {
                 'dry_run': env_bool('EXIF_DRY_RUN', False),
                 'keep_backups': env_bool('EXIF_KEEP_BACKUPS', True),
                 'encode_faces': env_bool('ENCODE_FACES', False),
+                'xmp_sidecar': env_bool('XMP_SIDECAR', False),
             },
             'logging': {
                 'level': (os.environ.get('LOG_LEVEL') or 'INFO').strip().upper(),
@@ -160,6 +165,11 @@ class Config:
                 raise ValueError("API key is still a placeholder")
         if self._config['sync']['interval'] <= 0:
             raise ValueError("SYNC_INTERVAL must be positive")
+        if self._config['sync']['interval'] > threading.TIMEOUT_MAX:
+            # The wait between cycles would raise, after a full sync.
+            raise ValueError("SYNC_INTERVAL is too large")
+        if self._config['sync']['full_scan_interval'] < 0:
+            raise ValueError("FULL_SCAN_INTERVAL must be 0 (never) or more seconds")
         if self._config['logging']['level'] not in {
             'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'
         }:
@@ -171,7 +181,8 @@ class Config:
     # ----- accessors -----
     @property
     def immich_url(self) -> str:
-        return self._config['immich']['url'].rstrip('/')
+        """Server URL without a trailing '/' or '/api' (the client adds /api)."""
+        return self._config['immich']['url'].rstrip('/').removesuffix('/api')
 
     @property
     def immich_api_keys(self) -> List[str]:
@@ -184,6 +195,14 @@ class Config:
     @property
     def sync_interval(self) -> int:
         return self._config['sync']['interval']
+
+    @property
+    def full_scan_interval(self) -> int:
+        return self._config['sync']['full_scan_interval']
+
+    @property
+    def xmp_sidecar(self) -> bool:
+        return self._config['writer']['xmp_sidecar']
 
     @property
     def dry_run(self) -> bool:

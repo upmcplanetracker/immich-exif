@@ -5,15 +5,23 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone, tzinfo
 from enum import Enum
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import requests
 
-from .exif_writer import ExifWriter
+from .exif_writer import ExifWriter, recover_interrupted_write
 from .face_fetcher import fetch_asset_faces
-from .immich_client import ImmichApiClient, ImmichResponseError
-from .state_manager import StateManager
+from .immich_client import (
+    ImmichApiClient,
+    ImmichAuthError,
+    ImmichResponseError,
+    ImmichServerError,
+    SyncInterrupted,
+    enumerate_all,
+    is_immich_not_found,
+)
+from .state_manager import NOT_FOUND_KEY, UNWRITTEN_KEY, StateManager
 
 
 logger = logging.getLogger(__name__)
@@ -28,6 +36,13 @@ CLOCK_SKEW_WARNING = timedelta(seconds=60)
 # so a killed container redoes little work.
 PERIODIC_SAVE_SECONDS = 30.0
 PERIODIC_SAVE_EVERY = 50
+# After this many API failures in a row, check whether the server still
+# answers. Each failure costs several retries, so working through a large
+# library with Immich down would take days.
+MAX_CONSECUTIVE_API_FAILURES = 5
+# Likewise for face lookups (Immich down, or no face.read permission): stop
+# asking for the rest of the run.
+MAX_CONSECUTIVE_FACE_FAILURES = 5
 
 # Fixed-offset zone names as Immich stores them in exifInfo.timeZone,
 # e.g. "UTC+7", "UTC-5", "UTC+5:30", "UTC+05:30" (also "GMT+…" or a bare
@@ -120,7 +135,20 @@ def _localize_date_time(
         )
         tz = timezone.utc
 
-    return instant.astimezone(tz).isoformat()
+    try:
+        return instant.astimezone(tz).isoformat()
+    except OverflowError:
+        # Year 1 or 9999 pushed out of range by the offset.
+        return instant.isoformat()
+
+
+def _file_signature(path: str) -> Optional[List[int]]:
+    """Return [size, mtime_ns], which changes when a file is replaced."""
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return [info.st_size, info.st_mtime_ns]
 
 
 class ProcessResult(Enum):
@@ -135,6 +163,8 @@ class ProcessResult(Enum):
     # The file Immich reports is not present here (library not mounted, NFS
     # down, mapping wrong). Retried via the pending queue, not an error.
     FILE_MISSING = "file_missing"
+    # Only its face names are outstanding and face lookups are failing.
+    FACES_PENDING = "faces_pending"
     ERROR = "error"
 
 
@@ -170,20 +200,35 @@ class SyncEngine:
         state_manager: StateManager,
         path_mappings: Optional[List[Tuple[str, str]]] = None,
         owner_id: Optional[str] = None,
+        full_scan_interval: int = 0,
+        on_progress: Optional[Callable[[], None]] = None,
     ):
         """
         Args:
+            full_scan_interval: Seconds after which a run lists every asset
+                instead of only those Immich reports as changed. 0 is never.
+            on_progress: Called after each asset (for the health check).
             owner_id: Immich user ID of the account behind ``client``'s API
                 key. If omitted, it is looked up via ``/api/users/me`` on the
                 first sync. Only assets owned by this user are processed.
         """
         self.client = client
         self.owner_id: Optional[str] = owner_id
+        self.full_scan_interval = full_scan_interval
+        self._on_progress = on_progress or (lambda: None)
+        # Whether the last run_sync() got through its list (or was asked to
+        # stop). Assets that failed one by one don't count against it.
+        self.completed = False
         # Set once the owner is known and this account's state file has been
         # checked for entries belonging to other users.
         self._owner_scope_ready = False
         # Assets skipped in the current run because another user owns them.
         self._other_owner_skipped = 0
+        # Failures in a row this run; see MAX_CONSECUTIVE_*.
+        self._api_failures = 0
+        self._face_failures = 0
+        # Assets whose faces could not be fetched this run.
+        self._faces_unknown: set[str] = set()
         # Asset IDs found this run by the search or the album diff (as
         # opposed to only being in the pending queue).
         self._fresh_candidates: set[str] = set()
@@ -316,16 +361,30 @@ class SyncEngine:
         dry_run = self.exif_writer.dry_run
         run_started = time.monotonic()
 
+        self.completed = False
         self._other_owner_skipped = 0
+        self._api_failures = self._face_failures = 0
+        self._faces_unknown = set()
         if not self._ensure_owner_scope():
             logger.error("Account owner unknown; skipping this sync to avoid "
                          "writing files owned by other users")
             return 0, 1
 
-        last_sync = self.state_manager.get_last_sync_time()
-        if last_sync is None:
+        # Prove progress can be recorded before touching any photo. Otherwise a
+        # full or read-only state folder means every run rewrites them all.
+        try:
+            self.state_manager.save()
+        except Exception:
+            logger.exception("Cannot write state file %s; not syncing this account",
+                             self.state_manager.database_path)
+            return 0, 1
+
+        last_sync = self._usable_watermark()
+        full_scan = last_sync is None or self._full_scan_due()
+        if full_scan:
+            logger.info("%s: checking all assets",
+                        "First sync" if last_sync is None else "Scheduled full scan")
             last_sync = "1800-01-01T00:00:00.000Z"
-            logger.info("First sync: fetching all assets")
         else:
             logger.info("Incremental sync since %s", last_sync)
 
@@ -333,6 +392,10 @@ class SyncEngine:
             asset_album_map = self.client.build_asset_album_map(
                 owner_id=self.owner_id
             )
+        except SyncInterrupted:
+            logger.info("Stop requested during the album scan; nothing was changed")
+            self.completed = True
+            return 0, 0
         except Exception:
             logger.exception("Cannot build asset-album map; aborting this sync")
             return 0, 1
@@ -346,6 +409,10 @@ class SyncEngine:
 
         try:
             assets_to_process = self._collect_candidates(last_sync, asset_album_map)
+        except SyncInterrupted:
+            logger.info("Stop requested during the asset search; nothing was changed")
+            self.completed = True
+            return 0, 0
         except Exception:
             logger.exception("Asset enumeration failed; aborting this sync")
             return 0, 1
@@ -362,39 +429,57 @@ class SyncEngine:
         counts = {result: 0 for result in ProcessResult}
         checked = 0
         interrupted = False
+        run_errors = 0  # problems with the run itself, not one asset
         last_save = time.monotonic()
+
+        def end_early(why: str, done: int) -> None:
+            """Queue every asset after the first *done* for the next run."""
+            remaining = assets_to_process[done:]
+            logger.info("%s; ending after %d of %d assets (%d queued for the next run)",
+                        why, done, len(assets_to_process), len(remaining))
+            if not dry_run:
+                pending = self.state_manager.get_pending()
+                for left in remaining:
+                    if left not in pending:
+                        self.state_manager.set_pending(left, "not_reached")
+
         for index, asset_id in enumerate(assets_to_process, start=1):
             if stop_event is not None and stop_event.is_set():
                 interrupted = True
-                remaining = assets_to_process[index - 1:]
-                logger.info(
-                    "Stop requested; ending after %d of %d assets (%d queued "
-                    "for the next run)",
-                    index - 1, len(assets_to_process), len(remaining),
-                )
-                if not dry_run:
-                    pending = self.state_manager.get_pending()
-                    for left in remaining:
-                        if left not in pending:
-                            self.state_manager.set_pending(left, "not_reached")
+                end_early("Stop requested", index - 1)
                 break
 
-            checked += 1
             try:
                 result = self._process_asset(asset_id, asset_album_map)
+            except SyncInterrupted:
+                interrupted = True
+                end_early("Stop requested", index - 1)
+                break
             except Exception:
                 logger.exception("Unhandled error while processing asset %s", asset_id)
                 result = ProcessResult.ERROR
 
+            checked += 1
             counts[result] += 1
             if result is ProcessResult.SKIPPED_OTHER_OWNER:
                 self._other_owner_skipped += 1
             if not dry_run:
                 if result in _DONE_RESULTS:
-                    self.state_manager.clear_pending(asset_id)
+                    if asset_id in self._faces_unknown:
+                        # Everything else is done; only the names are left.
+                        self.state_manager.set_pending(asset_id, "faces")
+                    else:
+                        self.state_manager.clear_pending(asset_id)
                 elif result is ProcessResult.ERROR:
                     self.state_manager.set_pending(asset_id, "error")
-                # FILE_MISSING sets its own entry (with the path).
+                # FILE_MISSING sets its own entry (with the path), and
+                # FACES_PENDING keeps the one it has.
+
+            self._on_progress()
+            if self._server_is_down():
+                run_errors += 1
+                end_early("Immich is not answering", index)
+                break
 
             if not dry_run and (
                 index % PERIODIC_SAVE_EVERY == 0
@@ -404,15 +489,20 @@ class SyncEngine:
                     self.state_manager.save()
                     last_save = time.monotonic()
                 except Exception:
+                    # Writing on would be work the next run has to repeat.
                     logger.exception("Periodic state save failed")
+                    run_errors += 1
+                    end_early("State can no longer be saved", index)
+                    break
             if index % PERIODIC_SAVE_EVERY == 0:
                 logger.info("Progress: %d/%d", index, len(assets_to_process))
 
         if stop_event is not None and stop_event.is_set():
             interrupted = True
 
+        self.completed = not run_errors
         processed = counts[ProcessResult.OK]
-        errors = counts[ProcessResult.ERROR]
+        errors = counts[ProcessResult.ERROR] + run_errors
         duration = time.monotonic() - run_started
         logger.info(
             "SYNC RUN SUMMARY%s\n"
@@ -424,6 +514,7 @@ class SyncEngine:
             "Skipped (not found / deleted): %d\n"
             "Skipped (owned by another user): %d\n"
             "File missing (retried next run): %d\n"
+            "Face names outstanding (retried next run): %d\n"
             "Errors (retried next run): %d\n"
             "Interrupted: %s\n"
             "Duration: %.1f seconds",
@@ -437,6 +528,7 @@ class SyncEngine:
             counts[ProcessResult.ASSET_NOT_FOUND],
             self._other_owner_skipped,
             counts[ProcessResult.FILE_MISSING],
+            len(self._faces_unknown),
             errors,
             "Yes" if interrupted else "No",
             duration,
@@ -449,6 +541,8 @@ class SyncEngine:
         # Enumeration completed and every unfinished asset is queued, so the
         # watermark can move even if some assets failed or the run stopped.
         self.state_manager.set_last_sync_time(next_watermark)
+        if full_scan:
+            self.state_manager.set_last_full_scan(next_watermark)
         pending_count = len(self.state_manager.get_pending())
         if pending_count:
             logger.info("%d assets queued for retry next run", pending_count)
@@ -457,9 +551,66 @@ class SyncEngine:
             self.state_manager.save()
         except Exception:
             logger.exception("Final state save failed")
+            self.completed = False
 
         logger.info("Sync complete: %d processed, %d errors", processed, errors)
         return processed, errors
+
+    def _usable_watermark(self) -> Optional[str]:
+        """Return the stored watermark, or None if a full scan is needed.
+
+        A run made while the clock was wrong (a host booting with a dead RTC
+        battery, before NTP) can store a time in the future. Everything
+        changed until then would be skipped without a trace.
+        """
+        stored = self.state_manager.get_last_sync_time()
+        when = _parse_iso(stored)
+        if when is None:
+            return None
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        now = datetime.now(timezone.utc)
+        server_now = getattr(self.client, "last_server_time", None)
+        if isinstance(server_now, datetime):
+            now = max(now, server_now)
+        if when > now:
+            logger.warning("Last sync time %s is in the future (was a clock "
+                           "wrong?); doing a full scan", stored)
+            return None
+        return stored
+
+    def _full_scan_due(self) -> bool:
+        """True if the periodic check of every asset is due.
+
+        It picks up what never marks an asset as changed in Immich, such as
+        naming a person, and anything an incremental search missed.
+        """
+        if not self.full_scan_interval:
+            return False
+        last = _parse_iso(self.state_manager.get_last_full_scan())
+        if last is None:
+            return True
+        if last.tzinfo is None:
+            last = last.replace(tzinfo=timezone.utc)
+        age = (datetime.now(timezone.utc) - last).total_seconds()
+        # Negative: recorded while the clock was wrong.
+        return age < 0 or age >= self.full_scan_interval
+
+    def _server_is_down(self) -> bool:
+        """After several API failures in a row, ask the server one plain
+        question. If it answers, the assets were the problem: carry on."""
+        if self._api_failures < MAX_CONSECUTIVE_API_FAILURES:
+            return False
+        try:
+            self.client.get_current_user()
+        except SyncInterrupted:
+            return False  # the caller's loop handles the stop
+        except Exception as exc:
+            logger.error("Immich failed %d assets in a row and a test request "
+                         "(%s)", self._api_failures, exc)
+            return True
+        self._api_failures = 0
+        return False
 
     def _capture_watermark(self) -> str:
         """Return the next run's updatedAfter value as an ISO 8601 string.
@@ -495,27 +646,25 @@ class SyncEngine:
         and assets queued for retry by earlier runs."""
         asset_ids: set[str] = set()
 
-        for batch in self.client.get_all_assets_paginated(last_sync):
-            for asset in batch:
-                if not isinstance(asset, dict):
-                    raise ImmichResponseError(
-                        f"Search result entry is not an object: {asset!r}")
-                asset_id = asset.get("id")
-                if not asset_id:
-                    continue
-                if self.owner_id is not None:
-                    _require_owner_id(asset)
-                if not self._owned_by_account(asset):
-                    # Partner asset (Immich partner sharing): not ours to write.
-                    self._other_owner_skipped += 1
-                    continue
-                asset_ids.add(asset_id)
+        found = enumerate_all(
+            lambda: self.client.get_all_assets_paginated(last_sync))
+        for asset_id, asset in found.items():
+            if self.owner_id is not None:
+                _require_owner_id(asset)
+            if not self._owned_by_account(asset):
+                # Partner asset (Immich partner sharing): not ours to write.
+                self._other_owner_skipped += 1
+                continue
+            asset_ids.add(asset_id)
 
         # Check both current album members and cached assets. The second group
         # is important: it detects an asset removed from its last album.
         cached_ids = self.state_manager.get_asset_ids()
         for asset_id in cached_ids | set(asset_album_map):
             previous = self.state_manager.get_asset_metadata(asset_id) or {}
+            if previous.get(NOT_FOUND_KEY):
+                # Gone from Immich. If it returns, the search reports it.
+                continue
             previous_albums = sorted(previous.get("albums") or [])
             current_albums = sorted(asset_album_map.get(asset_id, []))
             if previous_albums != current_albums:
@@ -534,17 +683,27 @@ class SyncEngine:
             and pending.get("reason") == "file_missing"
             and pending.get("path")
             and asset_id not in self._fresh_candidates
-            and not os.path.isfile(pending["path"])
+            and not self._file_present(pending["path"])
         ):
             # Unchanged in Immich and its file is still absent: skip the API
             # call. (A change in Immich puts it back in the search results.)
             logger.debug("Still missing: %s (asset %s)", pending["path"], asset_id)
             return ProcessResult.FILE_MISSING
+        if (
+            pending is not None
+            and pending.get("reason") == "faces"
+            and asset_id not in self._fresh_candidates
+            and self.exif_writer.encode_faces
+            and self._face_failures >= MAX_CONSECUTIVE_FACE_FAILURES
+        ):
+            self._faces_unknown.add(asset_id)
+            return ProcessResult.FACES_PENDING
 
         try:
             asset = self.client.get_asset_by_id(asset_id)
         except requests.exceptions.HTTPError as exc:
-            if exc.response is not None and exc.response.status_code in (400, 404):
+            if is_immich_not_found(exc.response):
+                self._api_failures = 0
                 # Asset was deleted from Immich or is otherwise permanently
                 # inaccessible. Record the skip so it doesn't reappear next
                 # run, but do not count it as an error.
@@ -553,18 +712,25 @@ class SyncEngine:
                     asset_id,
                     exc.response.status_code,
                 )
-                # Write a tombstone so _collect_candidates' album-membership
+                # Leave a tombstone so _collect_candidates' album-membership
                 # check doesn't re-queue this asset on the next run.
                 if not self.exif_writer.dry_run:
-                    self.state_manager.set_asset_metadata(
-                        asset_id, {"_not_found": True}
-                    )
+                    self.state_manager.mark_not_found(asset_id)
                 return ProcessResult.ASSET_NOT_FOUND
+            self._api_failures += 1
             logger.exception("Fetching asset %s failed", asset_id)
+            return ProcessResult.ERROR
+        except SyncInterrupted:
+            raise
+        except (ImmichServerError, ImmichAuthError) as exc:
+            self._api_failures += 1
+            logger.error("Fetching asset %s failed: %s", asset_id, exc)
             return ProcessResult.ERROR
         except Exception:
+            self._api_failures += 1
             logger.exception("Fetching asset %s failed", asset_id)
             return ProcessResult.ERROR
+        self._api_failures = 0
 
         if not self._owned_by_account(asset):
             # Safety net: candidates are already filtered, but never write a
@@ -577,26 +743,43 @@ class SyncEngine:
                 self.state_manager.remove_asset_metadata(asset_id)
             return ProcessResult.SKIPPED_OTHER_OWNER
 
+        if not self.exif_writer.dry_run:
+            self.state_manager.clear_not_found(asset_id)
+        previous = self.state_manager.get_asset_metadata(asset_id) or {}
+        written = self.state_manager.get_written_metadata(asset_id)
+
         metadata = self._map_asset_to_metadata(asset, asset_album_map)
+        # Never read "Immich doesn't know (yet)" as "delete it from the photo".
+        # exifInfo is absent until Immich has read the file; a capture date
+        # can be changed in Immich but not removed.
+        if asset.get("exifInfo") is None:
+            for field in ("description", "latitude", "longitude", "date_time"):
+                metadata[field] = previous.get(field, metadata[field])
+        metadata["date_time"] = metadata["date_time"] or previous.get("date_time") or ""
 
         if self.exif_writer.encode_faces:
-            faces = fetch_asset_faces(
-                asset_id=asset_id,
-                api_key=self.client._pool.current(),
-                base_url=self.client.api_url,
-            )
+            faces = self._fetch_faces(asset_id)
             if faces is None:
-                # Lookup failed: keep what we recorded last time so a
-                # transient error never erases names already in the file.
-                faces = (self.state_manager.get_asset_metadata(asset_id) or {}).get(
-                    "faces"
-                )
+                # Keep what we recorded last time so a failed lookup never
+                # erases names already in the file, and ask again next run.
+                self._faces_unknown.add(asset_id)
+                faces = previous.get("faces")
             metadata["faces"] = faces
+        else:
+            # Names written while ENCODE_FACES was on are still in the file.
+            metadata["faces"] = previous.get("faces")
 
-        if not self.state_manager.has_metadata_changed(asset_id, metadata):
+        changed = (self.state_manager.has_metadata_changed(asset_id, metadata)
+                   or self._sidecar_is_gone(metadata))
+        if not changed and UNWRITTEN_KEY not in previous:
             return ProcessResult.SKIPPED
 
         file_path = self._get_file_path(metadata.get("original_path", ""))
+        if not changed and (
+            not file_path or self._target_signature(file_path) == previous[UNWRITTEN_KEY]
+        ):
+            # Still the same file that could not take metadata before.
+            return ProcessResult.SKIPPED
         if not file_path:
             # Unresolvable or unsafe path: needs a config fix, retry later.
             logger.warning(
@@ -604,7 +787,7 @@ class SyncEngine:
                 asset_id, metadata.get("original_path"),
             )
             return ProcessResult.ERROR
-        if not os.path.isfile(file_path):
+        if not self._file_present(file_path):
             logger.warning(
                 "File missing for asset %s (originalPath=%r, resolved=%r); "
                 "will recheck next run",
@@ -616,31 +799,29 @@ class SyncEngine:
                 self.state_manager.set_pending(asset_id, "file_missing", file_path)
             return ProcessResult.FILE_MISSING
 
-        if self.exif_writer.is_read_only_video(file_path):
+        # A sidecar can describe any file, whatever its format.
+        sidecar = getattr(self.exif_writer, "sidecar", False)
+        if not sidecar and self.exif_writer.is_read_only_video(file_path):
             logger.info("Metadata write skipped (read-only video): %s", file_path)
-            if not self.exif_writer.dry_run:
-                self.state_manager.set_asset_metadata(asset_id, metadata)
+            self._record_unwritten(asset_id, metadata, file_path)
             return ProcessResult.READ_ONLY_VIDEO
 
-        if self.exif_writer.is_mislabeled_webp(file_path):
+        if not sidecar and self.exif_writer.is_mislabeled_webp(file_path):
             logger.warning(
                 "Metadata write skipped (RIFF/WebP file mislabeled as %s): %s",
                 os.path.splitext(file_path)[1] or "<no ext>",
                 file_path,
             )
-            if not self.exif_writer.dry_run:
-                self.state_manager.set_asset_metadata(asset_id, metadata)
+            self._record_unwritten(asset_id, metadata, file_path)
             return ProcessResult.SKIPPED_MISLABELED
 
-        previous = self.state_manager.get_asset_metadata(asset_id)
         # Immich's stored checksum is deliberately left as it is: it must keep
         # matching the file as uploaded, or phone apps stop recognising the
         # photo as backed up and upload it again as a new asset.
-        write_ok = self.exif_writer.write_metadata(file_path, metadata, previous)
+        write_ok = self.exif_writer.write_metadata(file_path, metadata, written)
         if not write_ok:
             if getattr(self.exif_writer, "last_write_skipped_format", False):
-                if not self.exif_writer.dry_run:
-                    self.state_manager.set_asset_metadata(asset_id, metadata)
+                self._record_unwritten(asset_id, metadata, file_path)
                 return ProcessResult.SKIPPED_MISLABELED
             logger.error("EXIF write failed for %s", file_path)
             return ProcessResult.ERROR
@@ -649,6 +830,55 @@ class SyncEngine:
             self.state_manager.set_asset_metadata(asset_id, metadata)
 
         return ProcessResult.OK
+
+    def _record_unwritten(
+        self, asset_id: str, metadata: Dict[str, Any], file_path: str
+    ) -> None:
+        """Skip this file until it is replaced, without claiming it was written."""
+        if not self.exif_writer.dry_run:
+            self.state_manager.set_unwritten(
+                asset_id, metadata, self._target_signature(file_path))
+
+    def _sidecar_is_gone(self, metadata: Dict[str, Any]) -> bool:
+        """True if the photo is there but its sidecar isn't: deleted, or left
+        behind when Immich moved the photo."""
+        if not getattr(self.exif_writer, "sidecar", False):
+            return False
+        path = self._get_file_path(metadata.get("original_path", ""))
+        return (path is not None and os.path.isfile(path)
+                and not os.path.lexists(self.exif_writer.target_path(path)))
+
+    def _target_signature(self, file_path: str) -> Optional[List[int]]:
+        """Signature of the file that is written: the photo or its sidecar."""
+        if getattr(self.exif_writer, "sidecar", False):
+            file_path = self.exif_writer.target_path(file_path)
+        return _file_signature(file_path)
+
+    def _file_present(self, path: str) -> bool:
+        """True if the photo is there, restoring it first if a killed ExifTool
+        left it under its backup name."""
+        return os.path.isfile(path) or (
+            not self.exif_writer.dry_run and recover_interrupted_write(path))
+
+    def _fetch_faces(self, asset_id: str) -> Optional[List[Dict[str, Any]]]:
+        """Return the asset's faces, or None if they could not be looked up."""
+        if self._face_failures >= MAX_CONSECUTIVE_FACE_FAILURES:
+            return None
+        faces = fetch_asset_faces(
+            asset_id=asset_id,
+            api_key=self.client._pool.current(),
+            base_url=self.client.api_url,
+        )
+        if faces is not None:
+            self._face_failures = 0
+            return faces
+        self._face_failures += 1
+        if self._face_failures == MAX_CONSECUTIVE_FACE_FAILURES:
+            logger.error(
+                "%d face lookups failed in a row (is face.read missing from the "
+                "API key?). Not asking again this run; those assets stay queued.",
+                self._face_failures)
+        return None
 
     @staticmethod
     def _map_asset_to_metadata(

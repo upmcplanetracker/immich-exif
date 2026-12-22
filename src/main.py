@@ -1,3 +1,5 @@
+import errno
+import fcntl
 import glob
 import json
 import logging
@@ -9,13 +11,19 @@ import sys
 import threading
 import time
 import traceback
-from typing import List, Mapping, Optional
+from typing import IO, List, Mapping, Optional
 
 from .config import Config
 from .exif_writer import ExifWriter
+from .health import Health, health_file
 from .heartbeat import Heartbeat, format_time
-from .immich_client import ImmichApiClient
-from .state_manager import StateLoadError, StateManager
+from .immich_client import ImmichApiClient, SyncInterrupted
+from .state_manager import (
+    StateLoadError,
+    StateManager,
+    database_path,
+    file_exists,
+)
 from .sync_engine import SyncEngine
 
 # Rotate the log file instead of letting it grow without bound.
@@ -120,13 +128,19 @@ def _stored_owner(path: str) -> Optional[str]:
     """Return the owner_id recorded in a state file.
 
     Returns "" when the file records no owner (pre-owner-scoping), and None
-    when it is missing or unreadable (never migrated).
+    when it is missing or not valid state (never migrated).
+
+    Raises:
+        StateLoadError: it could not be read. Treating that as missing would
+            start this user from empty state and never migrate the file.
     """
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return None
+    except OSError as exc:
+        raise StateLoadError(f"Could not read state file {path}: {exc}") from exc
     if not isinstance(data, dict):
         return None
     owner = data.get("owner_id")
@@ -134,7 +148,8 @@ def _stored_owner(path: str) -> Optional[str]:
 
 
 def resolve_state_path(base_path: str, owner_id: str, account_number: int,
-                       dry_run: bool, logger: logging.Logger) -> str:
+                       dry_run: bool, logger: logging.Logger,
+                       sidecar: bool = False) -> str:
     """Return this user's state file, migrating a positional one once.
 
     A positional file (sync_state.json, sync_state.account-N.json) is
@@ -142,9 +157,15 @@ def resolve_state_path(base_path: str, owner_id: str, account_number: int,
     this key's position (the pre-owner-scoping layout). It is renamed, so
     the next run finds it by user. In dry-run nothing is renamed; the old
     file is read in place.
+
+    Sidecars have state of their own: what is in the photos says nothing about
+    what is in the .xmp files, and each picks up where it was on switching.
     """
     target = _state_path_for_owner(base_path, owner_id)
-    if os.path.exists(target):
+    if sidecar:
+        root, extension = os.path.splitext(target)
+        return f"{root}.sidecar{extension}"
+    if file_exists(target) or file_exists(database_path(target)):
         return target
 
     root, extension = os.path.splitext(base_path)
@@ -170,6 +191,34 @@ def resolve_state_path(base_path: str, owner_id: str, account_number: int,
     return target
 
 
+def lock_state(base_path: str, logger: logging.Logger) -> Optional[IO[str]]:
+    """Take the single-instance lock for this state folder.
+
+    Two containers sharing a state folder would overwrite each other's state
+    and delete each other's temp files in the middle of a write. The kernel
+    drops the lock when the process ends, however it ends.
+
+    Returns:
+        The open lock file (keep it), or None where the filesystem has no locks.
+
+    Raises:
+        RuntimeError: another instance holds the lock.
+    """
+    os.makedirs(os.path.dirname(base_path) or ".", exist_ok=True)
+    handle = open(base_path + ".lock", "a", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        if exc.errno in (errno.EWOULDBLOCK, errno.EACCES):
+            raise RuntimeError(
+                f"Another immich-exif is already using {base_path}") from exc
+        logger.warning("No file locking on the state folder (%s); make sure "
+                       "only one immich-exif uses it", exc)
+        return None
+    return handle
+
+
 def remove_stale_state_temps(base_path: str, logger: logging.Logger) -> None:
     """Delete temp files left in the state folder by a killed save."""
     state_dir = os.path.dirname(base_path) or "."
@@ -186,6 +235,7 @@ def main() -> int:
     logger = None
     exif_writer = None
     heartbeat = None
+    state_lock = None
     exit_code = 0
     stop_event = threading.Event()
 
@@ -216,20 +266,26 @@ def main() -> int:
         logger.info("Immich accounts configured: %d", len(api_keys))
         logger.info("Base state file: %s", config.state_file)
         logger.info(
-            "Dry run: %s   Keep backups: %s   Encode faces: %s",
+            "Dry run: %s   Keep backups: %s   Encode faces: %s   XMP sidecars: %s",
             config.dry_run, config.keep_backups, config.encode_faces,
+            config.xmp_sidecar,
         )
+        logger.info("Full scan interval: %s", f"{config.full_scan_interval}s"
+                    if config.full_scan_interval else "never")
         for message in removed_setting_warnings(os.environ):
             logger.warning(message)
         logger.info("=" * 60)
 
         if not config.dry_run:
+            state_lock = lock_state(config.state_file, logger)
             remove_stale_state_temps(config.state_file, logger)
         exif_writer = ExifWriter(
             dry_run=config.dry_run,
             keep_backups=config.keep_backups,
             encode_faces=config.encode_faces,
+            sidecar=config.xmp_sidecar,
         )
+        health = Health(health_file())
         run_number = 0
         heartbeat = Heartbeat()
         heartbeat.start()
@@ -240,6 +296,7 @@ def main() -> int:
             cycle_processed = 0
             cycle_errors = 0
             heartbeat.running(run_number)
+            health.cycle_started()
 
             logger.info("-" * 60)
             logger.info(
@@ -247,6 +304,9 @@ def main() -> int:
                 run_number,
                 len(api_keys),
             )
+
+            synced_owners: set[str] = set()
+            covered_accounts = 0  # synced, or a second key of one that was
 
             # Each key is a separate user identity, not a failover credential.
             for account_number, api_key in enumerate(api_keys, start=1):
@@ -260,7 +320,8 @@ def main() -> int:
 
                 try:
                     # Pass exactly one key to this account's client.
-                    client = ImmichApiClient(config.immich_url, [api_key])
+                    client = ImmichApiClient(
+                        config.immich_url, [api_key], stop_event=stop_event)
 
                     # Resolve the Immich display name for this key once up front
                     # so every subsequent log line identifies the account by name
@@ -270,6 +331,8 @@ def main() -> int:
                     # account is skipped.
                     try:
                         user_info = client.get_current_user()
+                    except SyncInterrupted:
+                        break
                     except Exception as exc:
                         logger.error(
                             "Account %d (key suffix ...%s): could not look up "
@@ -291,9 +354,16 @@ def main() -> int:
                         or user_info.get('email')
                         or account_name
                     )
+                    if owner_id in synced_owners:
+                        logger.warning(
+                            "Account %d/%d [%s]: another key already synced this "
+                            "user; remove the extra key",
+                            account_number, len(api_keys), account_name)
+                        covered_accounts += 1
+                        continue
                     state_path = resolve_state_path(
                         config.state_file, owner_id, account_number,
-                        config.dry_run, logger,
+                        config.dry_run, logger, config.xmp_sidecar,
                     )
 
                     logger.info(
@@ -323,10 +393,14 @@ def main() -> int:
                         state_manager,
                         path_mappings=config.path_mappings,
                         owner_id=owner_id,
+                        full_scan_interval=config.full_scan_interval,
+                        on_progress=health.progress,
                     )
 
                     account_start = time.time()
                     processed, errors = engine.run_sync(stop_event=stop_event)
+                    synced_owners.add(owner_id)
+                    covered_accounts += engine.completed
                     duration = time.time() - account_start
 
                     state_manager.update_stats(
@@ -390,6 +464,8 @@ def main() -> int:
 
             if stop_event.is_set():
                 break
+            health.cycle_finished(
+                covered_accounts == len(api_keys), config.sync_interval)
             next_run = time.time() + config.sync_interval
             heartbeat.waiting(next_run)
             logger.info("Next full account cycle at %s", format_time(next_run))
@@ -412,6 +488,8 @@ def main() -> int:
                 exif_writer.close()
             except Exception:
                 pass
+        if state_lock is not None:
+            state_lock.close()
         if logger:
             logger.info("Shutdown complete")
     return exit_code

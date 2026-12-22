@@ -26,6 +26,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  actions: write  # to start CI on the new branch
 
 concurrency:
   group: update-exiftool
@@ -89,6 +90,14 @@ jobs:
             exit 1
           fi
           echo "Pinned: ${current_version}  Latest: ${latest}"
+
+          # A partly failed lookup can return an older release as "latest".
+          newest="$(printf '%s\n' "$current_version" "$latest" | sort -V | tail -n1)"
+          if [ "$newest" != "$latest" ]; then
+            echo "::warning::Latest found (${latest}) is older than the pinned ${current_version}; skipping."
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
           # Official checksum for the latest release: exiftool.org first,
           # then CPAN's CHECKSUMS file.
@@ -165,28 +174,33 @@ jobs:
         run: |
           set -euo pipefail
           branch="deps/exiftool-${LATEST}-${SHA:0:8}"
-          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
-            echo "Branch ${branch} already exists; a PR for this update is already open or was closed on purpose."
-            exit 0
-          fi
-
-          sed -i \
-            -e "s/^ARG EXIFTOOL_VERSION=.*/ARG EXIFTOOL_VERSION=${LATEST}/" \
-            -e "s/^ARG EXIFTOOL_SHA256=.*/ARG EXIFTOOL_SHA256=${SHA}/" \
-            Dockerfile
-          git diff --stat
-
           if [ "$CURRENT" = "$LATEST" ]; then
             title="deps(exiftool): correct ExifTool ${LATEST} checksum"
           else
             title="deps(exiftool): bump ExifTool from ${CURRENT} to ${LATEST}"
           fi
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$branch"
-          git commit -am "$title"
-          git push origin "$branch"
+          if git ls-remote --exit-code --heads origin "$branch" > /dev/null; then
+            prs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=all&head=${GITHUB_REPOSITORY_OWNER}:${branch}" --jq length)"
+            if [ "$prs" != "0" ]; then
+              echo "A PR for ${branch} is already open or was closed on purpose."
+              exit 0
+            fi
+            # An earlier run pushed the branch and then failed to open its PR.
+            echo "Branch ${branch} exists without a PR; opening it now."
+          else
+            sed -i \
+              -e "s/^ARG EXIFTOOL_VERSION=.*/ARG EXIFTOOL_VERSION=${LATEST}/" \
+              -e "s/^ARG EXIFTOOL_SHA256=.*/ARG EXIFTOOL_SHA256=${SHA}/" \
+              Dockerfile
+            git diff --stat
+
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git checkout -b "$branch"
+            git commit -am "$title"
+            git push origin "$branch"
+          fi
 
           body="$(cat <<EOF
           Updates the pinned ExifTool in the Dockerfile.
@@ -203,3 +217,5 @@ jobs:
           EOF
           )"
           gh pr create --base "$BASE" --head "$branch" --title "$title" --body "$body"
+          gh workflow run ci.yml --ref "$branch" \
+            || echo "::warning::Could not start CI for ${branch}; run it by hand."

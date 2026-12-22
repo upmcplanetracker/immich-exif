@@ -8,7 +8,7 @@ Writes metadata from your [Immich](https://immich.app) library (albums, favorite
 > **AI-written code.** I am not a real programmer. I vibe-coded this fork with AI (Claude) to fix bugs, add multi-account support, rework logging and add env-var configuration. I've run it extensively on my own setup, but **take a backup before you run it**.
 
 > [!CAUTION]
-> **`immich-exif` edits your original files, which permanently changes the checksums Immich uses for phone backup and its integrity check. No setting avoids this.** Before your first run, back up your library and Immich's database, turn off **Administration → Settings → Integrity checks → Checksum files**, and read [The checksum problem](docs/CONFIGURATION.md#checksums). If phones back up to the account you point this at, run it only on External Libraries.
+> **By default, `immich-exif` edits your original files, which permanently changes the checksums Immich uses for phone backup and its integrity check. `XMP_SIDECAR=1` avoids this: it writes [`.xmp` sidecar files](docs/CONFIGURATION.md#xmp-sidecars) and never touches the originals.** Without it, before your first run, back up your library and Immich's database, turn off **Administration → Settings → Integrity checks → Checksum files**, and read [The checksum problem](docs/CONFIGURATION.md#checksums). If phones back up to the account you point this at, run it only on External Libraries.
 
 ## Quick start
 
