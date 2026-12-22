@@ -14,6 +14,8 @@ Everything beyond the quick start. [Back to the README](../README.md).
 - [Configuration — Core Variables](#configuration--core-variables)
 - [Multi-User Sync](#multi-user-sync)
 - [Face Data](#face-data)
+- [XMP Sidecars](#xmp-sidecars)
+- [Health Check](#health-check)
 - [Safety](#safety--dry-run)
 - [The checksum problem](#checksums)
   - [What Immich uses the checksum for](#checksum-uses)
@@ -35,7 +37,7 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 
 **The cost.** Writing tags into a file changes its bytes and therefore its SHA-1 checksum, and Immich depends on that checksum for phone backups and integrity checks. That cost can't be engineered away. See [The checksum problem](#checksums) before your first run.
 
-**If you only want metadata to travel with your files,** consider whether Immich's own XMP sidecar files are enough for you. They sit next to the originals and leave the originals untouched, though they don't carry everything this tool writes (album names, for example).
+**To avoid that cost,** set `XMP_SIDECAR=1`. The same metadata goes to `.xmp` files next to the originals, which are never touched. See [XMP Sidecars](#xmp-sidecars).
 
 ## Data Sources
 
@@ -73,7 +75,10 @@ Provides direct read/write access to the original media files on disk — both I
 | Date conversion | ISO 8601 → EXIF dates in the photo's own time zone (local time + `OffsetTime*`; videos in UTC per the QuickTime spec); refuses garbage dates |
 | JPEG-in-HEIC detection | Atomic staged writes |
 | Dry-run and backup modes | Safe first runs |
-| Atomic state writes | Corrupt state is quarantined, not discarded; an unreadable state file is never overwritten |
+| Optional XMP sidecars | Writes `<file>.xmp` instead of editing originals when `XMP_SIDECAR=1` |
+| Scheduled full scans | Rechecks every asset weekly, catching people named later |
+| Health check | The container reports itself unhealthy when stuck or when accounts keep failing |
+| Atomic state writes | SQLite, one transaction per save. Corrupt state is quarantined, not discarded; an unreadable state file is never overwritten |
 | Graceful shutdown | Clean SIGTERM/SIGINT handling via `tini`; a 2-minute stop timeout lets a large write finish |
 | Leaves Immich's checksums alone | Never changes Immich's stored checksum, so phones don't re-upload edited photos (but see [The checksum problem](#checksums)) |
 | Optional face names | Writes recognised people to `XMP:PersonInImage` when `ENCODE_FACES=1` |
@@ -239,12 +244,15 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `IMMICH_API_KEY` | **Yes †** | — | Alias of `IMMICH_API_KEYS` — accepts one key or a comma-separated list, exactly the same way. |
 | `PATH_MAPPINGS` | No | — | Comma- or newline-separated `immich_prefix=local_prefix` pairs. Not needed if mount paths match `immich-server`. |
 | `SYNC_INTERVAL` | No | `900` | Seconds between sync cycles. `900` = 15 minutes. |
+| `FULL_SCAN_INTERVAL` | No | `604800` | Seconds between checks of every asset instead of only changed ones. `604800` = 7 days, `0` = never. See [Full scans](#full-scan). |
 | `LOG_LEVEL` | No | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL`. |
 | `LOG_FILE` | No | `/app/logs/exif-writer.log` | Log file path. Rotated at 10 MB, keeping 5 old files (`.1` … `.5`). |
 | `LOG_TO_FILE` | No | `1` | If `1`, writes logs to `LOG_FILE` and the console. If `0`, console only; no log directory required. |
-| `STATE_FILE` | No | `/app/state/sync_state.json` | Base path for sync state. Each Immich user gets its own file, `<name>.user-<user id>.json` (e.g. `sync_state.user-1a2b….json`). See [Multi-User Sync](#multi-user-sync). |
+| `STATE_FILE` | No | `/app/state/sync_state.json` | Base path for sync state. Each Immich user gets their own SQLite database, `<name>.user-<user id>.sqlite3`. Keep it on a local disk: SQLite locking is unreliable on some network shares. See [Multi-User Sync](#multi-user-sync). |
 | `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files and state are left untouched. |
 | `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, ExifTool saves a `<file>_original` sibling before each edit. Set `0` only after you trust the tool. |
+| `XMP_SIDECAR` | No | `0` | If `1`, write `<file>.xmp` next to each file and never modify the originals. See [XMP Sidecars](#xmp-sidecars). |
+| `HEALTH_FILE` | No | `/tmp/immich-exif-health.json` | Status file for the [health check](#health-check). |
 | `ENCODE_FACES` | No | `0` | If `1`, fetches faces from Immich and writes the names of recognised people to `XMP:PersonInImage`. Face boxes are not written. The API key needs the `face.read` permission. See [Face Data](#face-data). |
 | ~~`CHECKSUM_REPAIR`~~ | — | — | Removed. If still set to `1`, a warning is logged and it is ignored. See [The checksum problem](#checksums). |
 | ~~`DB_*`~~ | — | — | Removed (`DB_USERNAME`, `DB_PASSWORD`, `DB_HOSTNAME`, `DB_DATABASE_NAME`, `DB_PORT`). A leftover `DB_PASSWORD` logs a reminder that they can be deleted. |
@@ -265,7 +273,7 @@ IMMICH_API_KEYS=key_user1,key_user2
 
 - **Independent account sync** — each key is a distinct Immich user identity; a full incremental sync runs for each account in sequence every cycle.
 - **Owner-scoped writes** — each key only writes files owned by its own Immich user. Immich's search also returns a partner's photos when partner sharing has *Show in timeline* on, and shared albums contain other users' photos; those are skipped (the run summary counts them under *Skipped (owned by another user)*). Your own photos in someone else's shared album still get that album's name as a keyword. To cover a partner's library, add their own API key.
-- **Per-user state files** — each account's state is `sync_state.user-<Immich user id>.json`, so reordering, adding or removing keys never mixes up state. State files from older versions (`sync_state.json`, `sync_state.account-N.json`) are renamed to the new name on first start; the file is matched by the user it records, or by position if it predates owner tracking. Rolling back to an older image after that makes it start a full re-sync.
+- **Per-user state files** — each account's state is `sync_state.user-<Immich user id>.sqlite3`, so reordering, adding or removing keys never mixes up state. State files from older versions (`sync_state.json`, `sync_state.account-N.json`) are renamed to the new name on first start; the file is matched by the user it records, or by position if it predates owner tracking. Their contents are then imported into the database once, and the JSON file is kept as `….json.migrated`. To roll back to v1.2.0 or earlier, remove that suffix; the old version continues from the point of the import.
 - **Fault isolation** — if one account errors (including a key without `user.read`, or a state file that can't be read), it is logged and skipped; remaining accounts sync normally.
 - **Transient retries** — 5xx and connection errors retry with exponential backoff and jitter.
 
@@ -277,7 +285,7 @@ Face writing is **off by default**. To enable it:
 
 1. Give the API key the `face.read` permission (**User Settings → API Keys**).
 2. Set `ENCODE_FACES=1`.
-3. Run one [full scan](#full-scan) so photos `immich-exif` has already synced get their names.
+3. Photos `immich-exif` has already synced get their names at the next [full scan](#full-scan) (weekly by default).
 
 Faces are fetched per asset from Immich's `/api/faces` endpoint. The names of recognised people are written to `XMP:PersonInImage`, which Apple Photos, Lightroom, digiKam and most photo managers read. Unnamed faces are skipped. `IMMICH_URL` can be the plain server URL or the `/api` URL — `/api` is added if it is missing.
 
@@ -288,7 +296,7 @@ How names are handled:
 - **Only names count as a change.** Immich adjusting a face box or finding an unnamed face does not rewrite the file.
 - **Face boxes are not written.** Immich's own metadata extraction crashes on files with an incomplete face region block, so `immich-exif` never writes or clears MWG face regions (`XMP-mwg-rs:RegionInfo`). Regions already in a file, from a camera or another tool, are left untouched.
 
-**Naming people later.** Naming a person in Immich doesn't mark their photos as changed, so an incremental sync won't pick those photos up. Run a [full scan](#full-scan) after a round of naming.
+**Naming people later.** Naming a person in Immich doesn't mark their photos as changed, so an incremental sync won't pick those photos up. The next [full scan](#full-scan) does.
 
 | Symptom in the log | Cause |
 |---|---|
@@ -298,23 +306,51 @@ How names are handled:
 
 <a id="full-scan"></a>
 
-### Forcing a full scan
+### Full scans
 
-Each account's state file records when it last synced, and later runs only check assets changed since then. To recheck everything, stop the container (so it doesn't save over your edit), clear that time in each account's state file, and start it again:
+Most cycles only check assets that Immich reports as changed. Every `FULL_SCAN_INTERVAL` seconds (7 days by default) a cycle checks all of them instead, which picks up people you named and anything an incremental search missed. The first cycle after updating from v1.2.0 is a full scan too.
+
+A full scan makes one API call per asset (two with `ENCODE_FACES=1`), so it takes a while on a large library. Unchanged assets are not rewritten.
+
+To force one, stop the container, clear the last sync time in each account's database, and start it again:
 
 ```bash
 cd ~/immich-exif/state
-for f in sync_state*.json; do
+for f in sync_state*.sqlite3; do
   [ -f "$f" ] || continue
   python3 -c "
-import json, os, sys
-p = sys.argv[1]; s = json.load(open(p)); s['last_sync_time'] = None
-with open(p + '.tmp', 'w') as fh: json.dump(s, fh, indent=2)
-os.replace(p + '.tmp', p); print(p, 'cleared')" "$f"
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute(\"DELETE FROM meta WHERE key = 'last_sync_time'\"); db.commit()
+print(sys.argv[1], 'cleared')" "$f"
 done
 ```
 
-Then start the container. A full scan makes one API call per asset (two with `ENCODE_FACES=1`), so it takes a while on a large library; unchanged assets are not rewritten.
+<a id="xmp-sidecars"></a>
+
+## XMP Sidecars
+
+With `XMP_SIDECAR=1`, metadata is written to `<file>.xmp` (for example `IMG_1234.HEIC.xmp`) and the originals are never modified. Their checksums stay valid, so phone backup and Immich's **Checksum files** check keep working. Mounts must still be writable, because the sidecars go next to the originals.
+
+- **Same tags for every format:** `XMP:Subject` (albums), `Rating`, `Description`, `GPSLatitude`/`GPSLongitude`, `DateTimeOriginal` and, with `ENCODE_FACES=1`, `PersonInImage`. Formats that can't be written directly (MKV, AVI, BMP…) work too.
+- **Immich uses the same file.** It writes `<file>.xmp` itself when you edit a description, date, location or rating. `immich-exif` adds to an existing sidecar and keeps everything it didn't write. A sidecar made or edited by another program is backed up to `<file>.xmp_original` first, unless `EXIF_KEEP_BACKUPS=0`.
+- **Immich reads it back** once it has discovered the sidecar (the **Sidecar Metadata** job, or a library scan). It sees the values it already has, except that a favorite also gets a 5-star rating. Until discovery, the **Untracked files** integrity check may list new sidecars.
+- **Your photo software must read sidecars.** digiKam and darktable use this file name. Lightroom expects `IMG_1234.xmp` and only for raw files.
+- **Deleting a photo** in Immich removes its sidecar only if Immich has discovered it.
+
+**Switching.** Sidecars have their own sync state, so turning this on writes sidecars for the whole library. It does not undo edits already made to originals: to do that, see [Stopping immich-exif](#stopping), and restore before you switch. Turning it off again continues where the originals were left.
+
+<a id="health-check"></a>
+
+## Health Check
+
+The image has a `HEALTHCHECK` (every 5 minutes; `docker ps` or `podman ps` shows the result). The container is unhealthy when:
+
+- the next cycle is more than 10 minutes late,
+- a running cycle has finished no asset for 2.5 hours, or
+- three cycles in a row could not sync every account (Immich down, bad API key, unusable state). Single assets that fail don't count.
+
+`podman exec immich-exif python -m src.health` prints the reason. The status file is in `/tmp`, so with a read-only root filesystem keep the `/tmp` tmpfs.
 
 ## Safety — Dry Run
 
@@ -370,7 +406,7 @@ Favorites are written as `XMP:Rating=5`. Unfavoriting removes the rating only if
 - **Immich or storage failing mid-run.** After five failed assets in a row, a test request decides whether Immich is down; if so the run ends and the rest are queued. A state folder that can't be written stops the account before any photo is touched.
 - **ExifTool dying or hanging.** The file is queued for retry and ExifTool is restarted. It counts as hung after an hour without output.
 - **One instance per state folder.** A second container using the same `STATE_FILE` exits with an error (dry runs excepted).
-- **State files.** Written atomically (temp file, fsync, rename). A state file that can't be *read* (permissions, I/O error) skips that account rather than starting empty and overwriting it. One that reads but isn't valid state is renamed to `sync_state….json.corrupt-<timestamp>` and logged at `ERROR`; single malformed entries are dropped and rechecked. When an older schema is reset, a copy is kept as `….json.v<N>.bak`.
+- **State.** One SQLite database per account; each save is one transaction. State that can't be *read* (permissions, I/O error) skips that account rather than starting empty and overwriting it. One that reads but isn't valid state is renamed to `….corrupt-<timestamp>` and logged at `ERROR`; single malformed entries are dropped and rechecked. When an older schema is reset, a copy is kept as `….json.v<N>.bak`.
 - **Interrupted writes.** A leftover `<file>_exiftool_tmp` older than 10 minutes (from a killed run) is removed so the retry can write. JPEG-in-HEIC files are staged under a fixed hidden name (`.<name>.immich-exif-staging.jpg`) that the retry replaces, and their `_original` backup is written atomically, so a crash never leaves a truncated backup.
 - **Existing keywords and names are read before writing.** If that read fails, the asset is not written and is retried; adds use ExifTool's `-TAG-=value -TAG+=value` form, so a value is never stored twice.
 
@@ -418,7 +454,7 @@ Writing a tag into a file changes its bytes, so its SHA-1 changes. That leaves I
 
 There is no fourth row:
 
-- **Sidecars** don't change the original, so they don't have this problem, but they're a different tool. `immich-exif` writes into the file itself.
+- **Sidecars** don't change the original, so they don't have this problem. That is what [`XMP_SIDECAR=1`](#xmp-sidecars) does; the rest of this section is about the default mode, which writes into the file itself.
 - **Turning off the integrity check** only hides the first row's symptom. See [below](#checksum-check-off).
 - **Any other copy of an edited file** is a stranger to Immich, even with the checksums left alone: a photo downloaded from Immich to a phone, a folder synced back by Syncthing, or an export re-imported with the Immich CLI. Its hash isn't on file, so if a phone or the CLI meets it, it is uploaded as a new asset.
 - **Anything that later sets the checksums to match the files on disk** moves you from the first row to the second: a repair script, a database restore, or a future Immich feature. Any phone that still holds the originals will start uploading them again.
@@ -436,7 +472,7 @@ Immich keeps photos in two very different kinds of folder, and the risk is not t
 | Does the phone app back up into it? | **Yes.** These are the files phones compare their photos against | **No.** Phone backups never go into an External Library |
 | Risk of editing the files | Upload loop as soon as stored checksums are changed to match; permanent integrity-check failures otherwise | No upload loop from phone backups. Immich re-reads the changed files on its next library scan |
 
-**Lowest-risk setup:** mount only your External Library folders into `immich-exif`, and leave the upload library out. Assets in the upload library then log `File missing` and are skipped. That is noisy, but it is the whole point. Photos backed up from a phone are never edited.
+**Lowest-risk setup:** use [`XMP_SIDECAR=1`](#xmp-sidecars). If the metadata must be inside the files, mount only your External Library folders into `immich-exif`, and leave the upload library out. Assets in the upload library then log `File missing` and are skipped. That is noisy, but it is the whole point. Photos backed up from a phone are never edited.
 
 If you do mount the upload library, assume every phone backing up to that account is exposed to the loop the moment anything changes a stored checksum.
 
@@ -575,7 +611,7 @@ exiftool -diff photo.jpg photo.jpg_original
 
 ### "Rechecking N assets once" after an update
 
-v1.2.0 and earlier recorded some values as written that ExifTool had dropped: album names in HEIC, AVIF, WebP, GIF, JPEG XL and CR3 files, and favorites on videos. The first run after updating writes them, so expect those files to change. GPS on videos, and GPS and dates on GIFs, are filled in the next time the asset changes or on a [full scan](#full-scan).
+v1.2.0 and earlier recorded some values as written that ExifTool had dropped: album names in HEIC, AVIF, WebP, GIF, JPEG XL and CR3 files, and favorites on videos. The first run after updating writes them, so expect those files to change. GPS on videos, and GPS and dates on GIFs, are filled in by the same [full scan](#full-scan). Videos that already hold the same location, as most phone videos do, are not rewritten for it.
 
 ### Assets log "File missing"
 
@@ -639,7 +675,7 @@ Removing the empty block (`exiftool -XMP-mwg-rs:RegionInfo= file.jpg`) fixes the
 
 ### Face names missing from photos
 
-Check `ENCODE_FACES=1` and the `face.read` permission first. Photos synced before faces were enabled, or whose people you named in Immich afterwards, need a [full scan](#full-scan).
+Check `ENCODE_FACES=1` and the `face.read` permission first. Photos synced before faces were enabled, or whose people you named in Immich afterwards, get theirs at the next [full scan](#full-scan).
 
 ### Startup fails with "must be 1/0, true/false, yes/no or on/off"
 

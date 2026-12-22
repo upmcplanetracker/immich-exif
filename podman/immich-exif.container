@@ -43,6 +43,10 @@ Environment=IMMICH_URL=http://immich-server:2283
 # Start with a dry run; set to 0 once the [DRY RUN] log lines look right.
 Environment=EXIF_DRY_RUN=1
 Environment=EXIF_KEEP_BACKUPS=1
+# 1 writes <file>.xmp next to each file and never edits the originals.
+Environment=XMP_SIDECAR=0
+# Recheck every asset this often (seconds); 0 is never.
+Environment=FULL_SCAN_INTERVAL=604800
 Environment=LOG_FILE=/app/logs/exif-writer.log
 Environment=LOG_LEVEL=INFO
 Environment=STATE_FILE=/app/state/sync_state.json
@@ -64,6 +68,11 @@ Network=immich_default
 # Network=immich.network
 
 Tmpfs=/tmp
+# Same as the image's HEALTHCHECK, which some Podman builds don't pick up.
+HealthCmd=python -m src.health
+HealthInterval=5m
+HealthStartPeriod=2m
+HealthRetries=2
 NoNewPrivileges=true
 DropCapability=ALL
 # Optional hardening: only the mounted folders and /tmp stay writable.

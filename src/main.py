@@ -15,9 +15,15 @@ from typing import IO, List, Mapping, Optional
 
 from .config import Config
 from .exif_writer import ExifWriter
+from .health import Health, health_file
 from .heartbeat import Heartbeat, format_time
 from .immich_client import ImmichApiClient, SyncInterrupted
-from .state_manager import StateLoadError, StateManager
+from .state_manager import (
+    StateLoadError,
+    StateManager,
+    database_path,
+    file_exists,
+)
 from .sync_engine import SyncEngine
 
 # Rotate the log file instead of letting it grow without bound.
@@ -142,7 +148,8 @@ def _stored_owner(path: str) -> Optional[str]:
 
 
 def resolve_state_path(base_path: str, owner_id: str, account_number: int,
-                       dry_run: bool, logger: logging.Logger) -> str:
+                       dry_run: bool, logger: logging.Logger,
+                       sidecar: bool = False) -> str:
     """Return this user's state file, migrating a positional one once.
 
     A positional file (sync_state.json, sync_state.account-N.json) is
@@ -150,9 +157,15 @@ def resolve_state_path(base_path: str, owner_id: str, account_number: int,
     this key's position (the pre-owner-scoping layout). It is renamed, so
     the next run finds it by user. In dry-run nothing is renamed; the old
     file is read in place.
+
+    Sidecars have state of their own: what is in the photos says nothing about
+    what is in the .xmp files, and each picks up where it was on switching.
     """
     target = _state_path_for_owner(base_path, owner_id)
-    if os.path.exists(target):
+    if sidecar:
+        root, extension = os.path.splitext(target)
+        return f"{root}.sidecar{extension}"
+    if file_exists(target) or file_exists(database_path(target)):
         return target
 
     root, extension = os.path.splitext(base_path)
@@ -253,9 +266,12 @@ def main() -> int:
         logger.info("Immich accounts configured: %d", len(api_keys))
         logger.info("Base state file: %s", config.state_file)
         logger.info(
-            "Dry run: %s   Keep backups: %s   Encode faces: %s",
+            "Dry run: %s   Keep backups: %s   Encode faces: %s   XMP sidecars: %s",
             config.dry_run, config.keep_backups, config.encode_faces,
+            config.xmp_sidecar,
         )
+        logger.info("Full scan interval: %s", f"{config.full_scan_interval}s"
+                    if config.full_scan_interval else "never")
         for message in removed_setting_warnings(os.environ):
             logger.warning(message)
         logger.info("=" * 60)
@@ -267,7 +283,9 @@ def main() -> int:
             dry_run=config.dry_run,
             keep_backups=config.keep_backups,
             encode_faces=config.encode_faces,
+            sidecar=config.xmp_sidecar,
         )
+        health = Health(health_file())
         run_number = 0
         heartbeat = Heartbeat()
         heartbeat.start()
@@ -278,6 +296,7 @@ def main() -> int:
             cycle_processed = 0
             cycle_errors = 0
             heartbeat.running(run_number)
+            health.cycle_started()
 
             logger.info("-" * 60)
             logger.info(
@@ -287,6 +306,7 @@ def main() -> int:
             )
 
             synced_owners: set[str] = set()
+            covered_accounts = 0  # synced, or a second key of one that was
 
             # Each key is a separate user identity, not a failover credential.
             for account_number, api_key in enumerate(api_keys, start=1):
@@ -339,10 +359,11 @@ def main() -> int:
                             "Account %d/%d [%s]: another key already synced this "
                             "user; remove the extra key",
                             account_number, len(api_keys), account_name)
+                        covered_accounts += 1
                         continue
                     state_path = resolve_state_path(
                         config.state_file, owner_id, account_number,
-                        config.dry_run, logger,
+                        config.dry_run, logger, config.xmp_sidecar,
                     )
 
                     logger.info(
@@ -372,11 +393,14 @@ def main() -> int:
                         state_manager,
                         path_mappings=config.path_mappings,
                         owner_id=owner_id,
+                        full_scan_interval=config.full_scan_interval,
+                        on_progress=health.progress,
                     )
 
                     account_start = time.time()
                     processed, errors = engine.run_sync(stop_event=stop_event)
                     synced_owners.add(owner_id)
+                    covered_accounts += engine.completed
                     duration = time.time() - account_start
 
                     state_manager.update_stats(
@@ -440,6 +464,8 @@ def main() -> int:
 
             if stop_event.is_set():
                 break
+            health.cycle_finished(
+                covered_accounts == len(api_keys), config.sync_interval)
             next_run = time.time() + config.sync_interval
             heartbeat.waiting(next_run)
             logger.info("Next full account cycle at %s", format_time(next_run))

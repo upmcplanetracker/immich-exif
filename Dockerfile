@@ -96,5 +96,9 @@ RUN mkdir -p /app/logs /app/state \
 
 USER app
 
+# Reports a stuck loop, and accounts that keep failing. See src/health.py.
+HEALTHCHECK --interval=5m --timeout=15s --start-period=2m --retries=2 \
+    CMD ["python", "-m", "src.health"]
+
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-u", "-m", "src.main"]

@@ -32,7 +32,7 @@ from src.immich_client import (
     enumerate_all,
     is_immich_not_found,
 )
-from src.state_manager import StateLoadError, StateManager
+from src.state_manager import StateLoadError, StateManager, database_path
 from src.sync_engine import SyncEngine, _localize_date_time
 from tests.fixtures import FORMATS, write_sample
 from tests.test_boundaries import ME, _Client, _FakeEt, _Resp, _Writer
@@ -398,8 +398,8 @@ class EngineTests(TempDirCase):
         for body, pending in ((b"404 page not found", {"a"}),
                               (b'{"message": "Not found"}', set())):
             with self.subTest(body):
-                if os.path.exists(self.state_path):
-                    os.unlink(self.state_path)
+                if os.path.exists(database_path(self.state_path)):
+                    os.unlink(database_path(self.state_path))
                 client = _Client([self.asset("a")])
                 client.get_asset_by_id = mock.Mock(
                     side_effect=requests.HTTPError(response=_Resp(404, body)))
@@ -447,12 +447,10 @@ class EngineTests(TempDirCase):
     def test_future_watermark_forces_a_full_scan(self):
         client = _Client([self.asset("a")])
         self.run_sync(client)
-        with open(self.state_path, encoding="utf-8") as fh:
-            data = json.load(fh)
-        data["last_sync_time"] = (
-            datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
-        with open(self.state_path, "w", encoding="utf-8") as fh:
-            json.dump(data, fh)
+        state = StateManager(self.state_path, dry_run=False)
+        state.set_last_sync_time(
+            (datetime.now(timezone.utc) + timedelta(days=3)).isoformat())
+        state.save()
         self.run_sync(client)
         self.assertTrue(client.search_args[-1].startswith("1800-"))
 

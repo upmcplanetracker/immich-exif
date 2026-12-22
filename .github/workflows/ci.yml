@@ -61,3 +61,9 @@ jobs:
           status=0
           docker run --rm immich-exif:ci || status=$?
           test "$status" -eq 1
+      - name: Health check command runs in the image
+        run: |
+          docker inspect --format '{{json .Config.Healthcheck}}' immich-exif:ci
+          status=0
+          docker run --rm immich-exif:ci python -m src.health || status=$?
+          test "$status" -eq 1

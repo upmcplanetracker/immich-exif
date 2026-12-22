@@ -138,10 +138,9 @@ class OwnerScopeTests(unittest.TestCase):
 
     def test_owner_id_is_saved_to_state(self):
         self._engine(_FakeClient(self.assets)).run_sync()
-        with open(self.state_path, encoding="utf-8") as fh:
-            saved = json.load(fh)
-        self.assertEqual(saved["owner_id"], ME)
-        self.assertEqual(sorted(saved["asset_metadata"]), ["mine-1", "mine-2"])
+        saved = StateManager(state_file_path=self.state_path)
+        self.assertEqual(saved.get_owner_id(), ME)
+        self.assertEqual(saved.get_asset_ids(), {"mine-1", "mine-2"})
 
     def test_owner_from_constructor_skips_lookup(self):
         client = _FakeClient(self.assets, user_error=RuntimeError("no lookup"))

@@ -13,6 +13,8 @@
 #     gets tags it can store: album keywords go to XMP:Subject where IPTC is
 #     not possible (HEIC, AVIF, WebP, GIF, JXL, CR3, videos), video favorites
 #     to XMP:Rating, video GPS to QuickTime:GPSCoordinates.
+#   * XMP_SIDECAR=1 (default 0) — write '<file>.xmp' next to each photo instead
+#     and never open the photo for writing.
 #   * GPS: written with abs(value) + explicit N/S/E/W Ref tags.
 #   * Dates: ISO 8601 is normalized to EXIF 'YYYY:MM:DD HH:MM:SS'. Photos keep
 #     their local wall clock plus OffsetTime*; QuickTime dates are written
@@ -108,11 +110,26 @@ HEIC_FAMILY_EXTENSIONS = {'.heic', '.heif', '.hif'}
 # Photo formats ExifTool can't store IPTC in. It reports success anyway, so
 # keywords for these go to XMP:Subject.
 NO_IPTC_EXTENSIONS = HEIC_FAMILY_EXTENSIONS | {
-    '.avif', '.webp', '.gif', '.jxl', '.cr3',
+    '.avif', '.webp', '.gif', '.jxl', '.cr3', '.xmp',
 }
 
 # Formats that hold XMP but no EXIF: GPS and dates go to XMP too.
-XMP_ONLY_EXTENSIONS = {'.gif'}
+XMP_ONLY_EXTENSIONS = {'.gif', '.xmp'}
+
+# Same name Immich, digiKam and darktable use.
+SIDECAR_SUFFIX = '.xmp'
+_EMPTY_SIDECAR = """<?xpacket begin='\ufeff' id='W5M0MpCehiHzreSzNTczkc9d'?>
+<x:xmpmeta xmlns:x='adobe:ns:meta/'>
+<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>
+</rdf:RDF>
+</x:xmpmeta>
+<?xpacket end='w'?>"""
+# Written to x:xmptk of sidecars we create. Any other program that edits one
+# puts its own name there, and from then on the file is treated as theirs.
+SIDECAR_TOOLKIT = 'immich-exif'
+
+# About 55 m. Coordinates this close to those in a video are the same place.
+SAME_PLACE_DEGREES = 0.0005
 
 # Give up on an ExifTool command after this long without any output. Large
 # videos on slow storage are silent for many minutes, so this is generous.
@@ -239,6 +256,16 @@ def _ensure_backup(file_path: str) -> bool:
     return True
 
 
+def _is_own_sidecar(path: str) -> bool:
+    """True if we made this sidecar and nothing else has edited it since."""
+    try:
+        with open(path, 'rb') as handle:
+            head = handle.read(1024)
+    except OSError:
+        return False
+    return f"x:xmptk='{SIDECAR_TOOLKIT}'".encode() in head
+
+
 def _is_readable(path: str) -> bool:
     """Read *path* to the end; False on any I/O error.
 
@@ -289,7 +316,8 @@ def recover_interrupted_write(file_path: str) -> bool:
 class ExifWriter:
     def __init__(self, dry_run: Optional[bool] = None,
                  keep_backups: Optional[bool] = None,
-                 encode_faces: Optional[bool] = None):
+                 encode_faces: Optional[bool] = None,
+                 sidecar: Optional[bool] = None):
         self._dry_run = (_env_bool('EXIF_DRY_RUN', False)
                          if dry_run is None else dry_run)
         self._keep_backups = (_env_bool('EXIF_KEEP_BACKUPS', True)
@@ -298,6 +326,8 @@ class ExifWriter:
         # writes for users who haven't fetched face data yet.
         self._encode_faces = (_env_bool('ENCODE_FACES', False)
                               if encode_faces is None else encode_faces)
+        self._sidecar = (_env_bool('XMP_SIDECAR', False)
+                         if sidecar is None else sidecar)
         self._et: Optional[ExifToolHelper] = None
         self.last_write_skipped_format: bool = False
         # True only when the most recent write_metadata() call changed the
@@ -306,9 +336,14 @@ class ExifWriter:
         # Internal: whether the last _perform_write_passes() run changed the
         # file it was given (which may be a staging copy, not the original).
         self._last_passes_modified: bool = False
+        # Extra arguments for every write command.
+        self._write_args: List[str] = []
         if self._dry_run:
             logger.warning(
                 "ExifWriter running in DRY-RUN mode — no files will be modified.")
+        elif self._sidecar:
+            logger.info("ExifWriter: writing .xmp sidecars; photos and videos "
+                        "are never modified")
         elif not self._keep_backups:
             logger.warning(
                 "ExifWriter running WITHOUT backups — originals will be "
@@ -327,6 +362,14 @@ class ExifWriter:
     @property
     def encode_faces(self) -> bool:
         return self._encode_faces
+
+    @property
+    def sidecar(self) -> bool:
+        return self._sidecar
+
+    def target_path(self, file_path: str) -> str:
+        """The file that receives *file_path*'s metadata."""
+        return file_path + SIDECAR_SUFFIX if self._sidecar else file_path
 
     # ----- lifecycle -----
     def _get_et(self) -> ExifToolHelper:
@@ -489,6 +532,9 @@ class ExifWriter:
         self.last_write_skipped_format = False
         self.last_write_modified_file = False
 
+        if self._sidecar:
+            return self._write_sidecar(file_path, metadata, previous_metadata or {})
+
         if not self.is_supported_file(file_path):
             # Unsupported extension (e.g. .bmp) — not an error, just a skip.
             # Set the flag so callers (sync_engine) can distinguish "skipped
@@ -555,8 +601,92 @@ class ExifWriter:
         if not self._clear_stale_exiftool_tmp(file_path):
             return False
 
+        return self._write_in_place(
+            file_path, params, tag_dict, backup=self._keep_backups)
+
+    def _write_sidecar(self, file_path: str, metadata: Dict[str, Any],
+                       previous: Dict[str, Any]) -> bool:
+        """Write to '<file>.xmp', creating it or adding to an existing one.
+
+        An existing sidecar may be Immich's or a photo editor's: everything we
+        didn't write stays, as it does inside photos, and it is backed up like
+        a photo. Our own are not: they can be made again.
+        """
+        sidecar = self.target_path(file_path)
+        is_new = not os.path.lexists(sidecar)
+        if is_new:
+            # Also after the photo was moved or the sidecar deleted: nothing
+            # we wrote before is in this one.
+            previous = {}
+        elif not self._dry_run and not self._clear_stale_exiftool_tmp(sidecar):
+            return False
+        try:
+            params = self._build_params(sidecar, metadata, previous, False)
+        except KeywordReadError as e:
+            if self._is_permanent_rejection(sidecar, self._extract_stderr(e.__cause__)):
+                self.last_write_skipped_format = True
+            logger.error("Not writing %s: %s", sidecar, e)
+            return False
+        tag_dict = self._build_tag_dict(metadata, previous, False, xmp_only=True)
+        if not params and not tag_dict:
+            return True
+        if self._dry_run:
+            logger.info("[DRY RUN] exiftool %s %s %s", params, tag_dict, sidecar)
+            return True
+        ours = is_new or _is_own_sidecar(sidecar)
+        self._write_args = [f'-XMP-x:XMPToolkit={SIDECAR_TOOLKIT}'] if ours else []
+        try:
+            if is_new:
+                return self._create_sidecar(file_path, sidecar, params, tag_dict)
+            return self._write_in_place(
+                sidecar, params, tag_dict, backup=self._keep_backups and not ours)
+        finally:
+            self._write_args = []
+
+    def _create_sidecar(self, file_path: str, sidecar: str, params: List[str],
+                        tag_dict: Dict[str, Any]) -> bool:
+        """Make a sidecar that didn't exist, complete or not at all."""
+        # Complete it under another name, so no half-made sidecar is ever seen.
+        # Fixed name, for the reason given in _staging_path().
+        directory, name = os.path.split(sidecar)
+        staging = os.path.join(directory, f'.{name}.immich-exif-staging{SIDECAR_SUFFIX}')
+        try:
+            for leftover in (staging, staging + '_exiftool_tmp'):
+                if os.path.lexists(leftover):
+                    os.unlink(leftover)
+            with open(staging, 'x', encoding='utf-8') as handle:
+                handle.write(_EMPTY_SIDECAR)
+            shutil.copymode(file_path, staging)
+            if not self._perform_write_passes(
+                    staging, params, tag_dict, force_overwrite=True):
+                return False
+            _fsync_file(staging)
+            try:
+                # Unlike a rename, fails if Immich made one in the meantime.
+                os.link(staging, sidecar)
+            except FileExistsError:
+                logger.warning("%s appeared while writing it; will retry", sidecar)
+                return False
+            except OSError:
+                os.rename(staging, sidecar)  # no hard links here
+            _fsync_dir(directory)
+            self.last_write_modified_file = True
+            return True
+        except OSError as e:
+            logger.error("Could not create %s: %s", sidecar, e)
+            return False
+        finally:
+            if os.path.lexists(staging):
+                try:
+                    os.unlink(staging)
+                except OSError as e:
+                    logger.warning("Could not remove %s: %s", staging, e)
+
+    def _write_in_place(self, file_path: str, params: List[str],
+                        tag_dict: Dict[str, Any], backup: bool) -> bool:
+        """Back up *file_path* if asked to, edit it, and flush it to disk."""
         backup_created = False
-        if self._keep_backups:
+        if backup:
             try:
                 backup_created = _ensure_backup(file_path)
             except OSError as e:
@@ -727,7 +857,7 @@ class ExifWriter:
         self._last_passes_modified = False
 
         if params:
-            cli_params = list(params)
+            cli_params = self._write_args + params
             if force_overwrite:
                 cli_params = ['-overwrite_original'] + cli_params
             cli_params.append(file_path)
@@ -784,7 +914,7 @@ class ExifWriter:
                     self._last_passes_modified = True
 
         if tag_dict and ok:
-            cli_params: List[str] = []
+            cli_params: List[str] = list(self._write_args)
             try:
                 description = next(iter(tag_dict.values()))
                 with tempfile.NamedTemporaryFile(
@@ -938,19 +1068,45 @@ class ExifWriter:
         params.extend(self._keyword_params(file_path, metadata, previous, is_video))
         params.extend(self._favorite_params(metadata, previous, is_video))
         xmp_only = os.path.splitext(file_path.lower())[1] in XMP_ONLY_EXTENSIONS
-        params.extend(self._location_params(metadata, previous, is_video, xmp_only))
+        location = self._location_params(metadata, previous, is_video, xmp_only)
+        if not (is_video and location and self._video_is_at(
+                file_path, metadata.get('latitude'), metadata.get('longitude'))):
+            params.extend(location)
         params.extend(self._datetime_params(metadata, previous, is_video, xmp_only))
         params.extend(self._face_params(file_path, metadata, previous, is_video))
         return params
 
+    def _video_is_at(self, file_path: str, latitude: Any, longitude: Any) -> bool:
+        """True if the video already holds this location.
+
+        Phones record it themselves. Rewriting a large file to repeat it would
+        only cost time and, with backups on, the video's size again.
+        """
+        if latitude is None or longitude is None:
+            return False
+        try:
+            row = self._get_et().get_tags(
+                file_path, tags=['Composite:GPSLatitude#', 'Composite:GPSLongitude#'])[0]
+            return (abs(float(row['GPSLatitude']) - float(latitude)) < SAME_PLACE_DEGREES
+                    and abs(float(row['GPSLongitude']) - float(longitude))
+                    < SAME_PLACE_DEGREES)
+        except (KeyError, TypeError, ValueError, ExifToolExecuteError):
+            return False  # no location in the file, or not a readable one
+        except Exception as e:
+            logger.debug("Could not read the location of %s: %s", file_path, e)
+            self._discard_et()
+            return False
+
     def _build_tag_dict(self, metadata: Dict[str, Any], previous: Dict[str, Any],
-                        is_video: bool) -> Dict[str, Any]:
+                        is_video: bool, xmp_only: bool = False) -> Dict[str, Any]:
         cur = metadata.get('description', '') or ''
         prev = previous.get('description', '') or ''
         if cur == prev:
             return {}
         if is_video:
             return {'QuickTime:Description': cur}
+        if xmp_only:
+            return {'XMP:Description': cur}
         return {'EXIF:ImageDescription': cur, 'XMP:Description': cur}
 
     @staticmethod
@@ -1023,6 +1179,8 @@ class ExifWriter:
         return params
 
     def _read_keywords(self, file_path: str, tag: str) -> List[str]:
+        if self._sidecar and not os.path.lexists(file_path):
+            return []  # a sidecar that is about to be created
         tags_to_read = [tag]
         if tag == 'XMP:Subject':
             tags_to_read.append('XMP-dc:Subject')
