@@ -69,7 +69,7 @@ Provides direct read/write access to the original media files on disk — both I
 | Upload and External Library support | Zero config when container paths match `immich-server` |
 | Per-file diff | Only writes tags that actually changed |
 | Non-destructive keywords | Never removes keywords you added yourself |
-| Correct GPS handling | Absolute values plus explicit N/S/E/W reference tags |
+| Correct GPS handling | Absolute values plus explicit N/S/E/W reference tags; `QuickTime:GPSCoordinates` for videos |
 | Date conversion | ISO 8601 → EXIF dates in the photo's own time zone (local time + `OffsetTime*`; videos in UTC per the QuickTime spec); refuses garbage dates |
 | JPEG-in-HEIC detection | Atomic staged writes |
 | Dry-run and backup modes | Safe first runs |
@@ -329,7 +329,7 @@ With the default `EXIF_KEEP_BACKUPS=1`, ExifTool saves a sibling `<original-name
 /photo/2023/IMG_1234.jpg_original  ← byte-for-byte original
 ```
 
-The backup is made once, before the first write, and never replaced by later writes. It is the file exactly as Immich received it, so its bytes still match Immich's stored checksum. That is what lets you undo every write later (see [Stopping immich-exif](#stopping)). Backups take as much space as the photos themselves.
+The backup is made once, before the first write, and never replaced by later writes. It starts as a hard link to the photo (a copy where the filesystem has no hard links), so the photo is never missing from its own path, even if the container is killed mid-write. It is the file exactly as Immich received it, so its bytes still match Immich's stored checksum. That is what lets you undo every write later (see [Stopping immich-exif](#stopping)). Backups take as much space as the photos themselves.
 
 Immich's **Untracked files** integrity check lists these backups, because they are files in the upload folder that Immich doesn't know about. Deleting those entries in Immich deletes the backups. Leave them alone unless you mean to remove the backups.
 
@@ -350,6 +350,15 @@ Keyword writes are surgical, not destructive:
 - Adds any new albums as keywords
 - Keywords added manually in Lightroom, digiKam, etc. are **never** removed
 
+Where album names go depends on what the format can hold:
+
+| Files | Tag |
+|---|---|
+| JPEG, PNG, TIFF, PSD, most raw formats | `IPTC:Keywords` |
+| HEIC/HEIF, AVIF, WebP, GIF, JPEG XL, CR3, videos | `XMP:Subject` |
+
+Favorites are written as `XMP:Rating=5`. Unfavoriting removes the rating only if it is still 5.
+
 ## Safety — State & Error Handling
 
 - **Retry queue.** An asset that fails (ExifTool error, API error), whose file is missing, or that wasn't reached before a stop is recorded in its account's state file and retried on the next run. Successful work is kept; only the unfinished assets are redone.
@@ -357,6 +366,10 @@ Keyword writes are surgical, not destructive:
 - **Missing files.** "File missing" is not counted as an error. The asset is rechecked on later runs with a local file check only (no API call), and fully processed as soon as the file appears or the asset changes in Immich.
 - **Incomplete or odd API data aborts the run instead of guessing:** an album that can't be read, a search page with an invalid `nextPage`, a search result without `ownerId`, or an asset response that is empty or for a different asset. Untitled albums are skipped (they have no name to write).
 - The sync engine does not prune cached assets from an incremental search, since that search is not a complete inventory.
+- **Files that can't take metadata** (damaged, mislabeled, read-only video formats) are skipped until the file itself changes, then written in full.
+- **Immich or storage failing mid-run.** After five failed assets in a row, a test request decides whether Immich is down; if so the run ends and the rest are queued. A state folder that can't be written stops the account before any photo is touched.
+- **ExifTool dying or hanging.** The file is queued for retry and ExifTool is restarted. It counts as hung after an hour without output.
+- **One instance per state folder.** A second container using the same `STATE_FILE` exits with an error (dry runs excepted).
 - **State files.** Written atomically (temp file, fsync, rename). A state file that can't be *read* (permissions, I/O error) skips that account rather than starting empty and overwriting it. One that reads but isn't valid state is renamed to `sync_state….json.corrupt-<timestamp>` and logged at `ERROR`; single malformed entries are dropped and rechecked. When an older schema is reset, a copy is kept as `….json.v<N>.bak`.
 - **Interrupted writes.** A leftover `<file>_exiftool_tmp` older than 10 minutes (from a killed run) is removed so the retry can write. JPEG-in-HEIC files are staged under a fixed hidden name (`.<name>.immich-exif-staging.jpg`) that the retry replaces, and their `_original` backup is written atomically, so a crash never leaves a truncated backup.
 - **Existing keywords and names are read before writing.** If that read fails, the asset is not written and is retried; adds use ExifTool's `-TAG-=value -TAG+=value` form, so a value is never stored twice.
@@ -560,6 +573,10 @@ exiftool -diff photo.jpg photo.jpg_original
 
 ## Troubleshooting
 
+### "Rechecking N assets once" after an update
+
+v1.2.0 and earlier recorded some values as written that ExifTool had dropped: album names in HEIC, AVIF, WebP, GIF, JPEG XL and CR3 files, and favorites on videos. The first run after updating writes them, so expect those files to change. GPS on videos, and GPS and dates on GIFs, are filled in the next time the asset changes or on a [full scan](#full-scan).
+
 ### Assets log "File missing"
 
 The `WARNING` line shows both `originalPath` (inside `immich-server`) and `resolved` (inside `immich-exif`). These assets are queued and rechecked every run (a local file check, no API call), and are not counted as errors. If you left a library out on purpose (for example the upload library, see [Upload library vs External Libraries](#upload-vs-external)), that is expected. Otherwise compare the two paths:
@@ -691,7 +708,7 @@ The workflow **Build and Publish Immich EXIF** runs when a `vX.Y.Z` tag is pushe
 | A `vX.Y.Z` tag (pushed, or picked when running by hand) | `X.Y.Z`, `X.Y` and `latest` |
 | Run by hand on the default branch | `latest` |
 
-Both are built for `linux/amd64` and `linux/arm64` and pushed to `ghcr.io/<owner>/<repo>`.
+Tests run first (the **CI** workflow, which also runs on every pull request, inside the image with its pinned ExifTool); nothing is published if they fail. Both are built for `linux/amd64` and `linux/arm64` and pushed to `ghcr.io/<owner>/<repo>`.
 
 ## Running Locally (Without Docker)
 

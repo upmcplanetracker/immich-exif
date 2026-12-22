@@ -7,13 +7,15 @@ though no EXIF changes were written.
 
 A state file that cannot be *read* (I/O or permission error) stops the
 account instead of starting empty, because the empty state would then be
-saved over the real one. A file that reads but is not valid state is moved
+saved over the real one. The same goes for one whose existence can't be checked
+(stale network mount): only a definite "no such file" counts as a first run. A file that reads but is not valid state is moved
 aside (quarantined) first, so nothing is overwritten.
 """
 
 import copy
 import json
 import logging
+import math
 import os
 import shutil
 import tempfile
@@ -21,12 +23,17 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Set
 
 from .config import env_bool
+from .exif_writer import NO_IPTC_EXTENSIONS, VIDEO_EXTENSIONS, XMP_ONLY_EXTENSIONS
 from .face_fetcher import face_names
 
 
 logger = logging.getLogger(__name__)
 
 _STATE_VERSION = 3
+
+# Which set of "where does this tag go" rules wrote the files. Raised when the
+# rules change so that load() can requeue what the old ones silently dropped.
+_TAG_RULES = 2
 
 _DEFAULT_STATE: Dict[str, Any] = {
     "version": _STATE_VERSION,
@@ -36,8 +43,10 @@ _DEFAULT_STATE: Dict[str, Any] = {
     # one-time cleanup of entries owned by other users.
     "owner_id": None,
     "asset_metadata": {},
+    # Optional field, like "pending": see _TAG_RULES.
+    "tag_rules": _TAG_RULES,
     # Assets to retry on the next run whatever the watermark says:
-    # {asset_id: {"reason": "error" | "file_missing" | "not_reached",
+    # {asset_id: {"reason": "error" | "file_missing" | "not_reached" | "faces",
     #             "path": resolved local path or None}}
     # Optional field: older versions ignore it, so no schema bump.
     "pending": {},
@@ -49,7 +58,16 @@ _DEFAULT_STATE: Dict[str, Any] = {
 }
 
 
-_PENDING_REASONS = {"error", "file_missing", "not_reached"}
+_PENDING_REASONS = {"error", "file_missing", "not_reached", "faces"}
+
+
+# Bookkeeping keys inside an asset entry, next to its metadata.
+# _not_found: Immich said the asset is gone; the rest is what we last wrote.
+# _unwritten: [size, mtime_ns] of a file that can't take metadata. The entry's
+#             metadata was NOT written; _written holds what was, if anything.
+NOT_FOUND_KEY = "_not_found"
+UNWRITTEN_KEY = "_unwritten"
+WRITTEN_KEY = "_written"
 
 
 class StateLoadError(Exception):
@@ -101,13 +119,12 @@ class StateManager:
 
     def load(self) -> None:
         """Load state, resetting older schemas and quarantining invalid files."""
-        if not os.path.exists(self.state_file_path):
-            logger.info("No existing state file at %s", self.state_file_path)
-            return
-
         try:
             with open(self.state_file_path, "r", encoding="utf-8") as state_file:
                 loaded = json.load(state_file)
+        except FileNotFoundError:
+            logger.info("No existing state file at %s", self.state_file_path)
+            return
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
             self._quarantine_corrupt_file(exc)
             return
@@ -169,7 +186,8 @@ class StateManager:
         for asset_id, entry in asset_metadata.items():
             albums = entry.get("albums") if isinstance(entry, dict) else None
             if not isinstance(entry, dict) or not (
-                albums is None or isinstance(albums, list)
+                albums is None or (isinstance(albums, list)
+                                   and all(isinstance(a, str) for a in albums))
             ):
                 dropped += 1
                 continue
@@ -189,10 +207,55 @@ class StateManager:
                     }
 
         self._load_stats(loaded.get("stats"))
+        if loaded.get("tag_rules") != _TAG_RULES:
+            self._requeue_dropped_tags()
 
         logger.info("Loaded state: %d assets, %d pending retry",
                     len(self._state["asset_metadata"]),
                     len(self._state["pending"]))
+
+    def _requeue_dropped_tags(self) -> None:
+        """Correct entries that older versions recorded as written but weren't.
+
+        ExifTool can't store IPTC keywords in HEIC and similar formats, nor
+        the tags once used for video favorites and GPS, and says nothing about
+        it. Older versions therefore recorded albums, favorites and GPS those
+        files never received. Forget exactly those values, so they count as
+        changes. Assets with lost albums or favorites are queued now; GPS and
+        GIF dates (usually in the file already, or rarely needed) wait for the
+        asset's next change or a full scan, to avoid rewriting every video.
+
+        Also rechecks assets marked "not found": a reverse proxy's 404 page
+        used to be enough to drop one permanently.
+        """
+        queued = 0
+        for asset_id, entry in list(self._state["asset_metadata"].items()):
+            requeue = False
+            if entry.get(NOT_FOUND_KEY):
+                del self._state["asset_metadata"][asset_id]
+                requeue = True
+            else:
+                ext = os.path.splitext(str(entry.get("original_path")).lower())[1]
+                is_video = ext in VIDEO_EXTENSIONS
+                if ext in NO_IPTC_EXTENSIONS and entry.get("albums"):
+                    entry["albums"] = []
+                    requeue = True
+                if is_video and entry.get("is_favorite"):
+                    entry["is_favorite"] = False
+                    requeue = True
+                if is_video or ext in XMP_ONLY_EXTENSIONS:
+                    entry["latitude"] = entry["longitude"] = None
+                if ext in XMP_ONLY_EXTENSIONS:
+                    entry["date_time"] = ""
+            if requeue:
+                queued += 1
+                if asset_id not in self._state["pending"]:
+                    self.set_pending(asset_id, "not_reached")
+        if queued:
+            logger.warning(
+                "Rechecking %d assets once: older versions could not write album "
+                "names to HEIC, AVIF, WebP, GIF, JXL and CR3 files, or favorites "
+                "to videos, but recorded them as written", queued)
 
     def _load_stats(self, stats: Any) -> None:
         """Copy numeric stats, ignoring anything that isn't a number."""
@@ -200,7 +263,8 @@ class StateManager:
             return
         for key, default in _DEFAULT_STATE["stats"].items():
             value = stats.get(key)
-            if isinstance(value, (int, float)) and not isinstance(value, bool):
+            if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                    and math.isfinite(value)):
                 self._state["stats"][key] = type(default)(value)
 
     def _keep_copy(self, suffix: str) -> None:
@@ -310,6 +374,38 @@ class StateManager:
 
     def get_asset_metadata(self, asset_id: str) -> Optional[Dict[str, Any]]:
         return self._state["asset_metadata"].get(asset_id)
+
+    def get_written_metadata(self, asset_id: str) -> Dict[str, Any]:
+        """Return what was last really written to the asset's file.
+
+        Differs from get_asset_metadata() for a file that was skipped as
+        unwriteable: diffing against its skipped values would leave them out
+        of the file for good once it can be written.
+        """
+        entry = self.get_asset_metadata(asset_id) or {}
+        if UNWRITTEN_KEY in entry:
+            return entry.get(WRITTEN_KEY) or {}
+        return entry
+
+    def set_unwritten(self, asset_id: str, metadata: Dict[str, Any],
+                      signature: Optional[list]) -> None:
+        """Record that *metadata* could not be put in the file as it is now."""
+        written = {k: v for k, v in self.get_written_metadata(asset_id).items()
+                   if k != NOT_FOUND_KEY}
+        self.set_asset_metadata(asset_id, {
+            **metadata, UNWRITTEN_KEY: signature, WRITTEN_KEY: written or None})
+
+    def mark_not_found(self, asset_id: str) -> None:
+        """Remember that Immich no longer has the asset, keeping its history
+        so our keywords can still be managed if it comes back."""
+        entry = self.get_asset_metadata(asset_id) or {}
+        self.set_asset_metadata(asset_id, {**entry, NOT_FOUND_KEY: True})
+
+    def clear_not_found(self, asset_id: str) -> None:
+        """The asset is back: forget the marker (and an entry that held only it)."""
+        entry = self.get_asset_metadata(asset_id) or {}
+        if entry.pop(NOT_FOUND_KEY, None) and not entry:
+            self._state["asset_metadata"].pop(asset_id, None)
 
     def get_asset_ids(self) -> Set[str]:
         """Return IDs currently represented in the cache."""

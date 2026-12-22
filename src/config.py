@@ -8,6 +8,7 @@
 # accept 1/0, true/false, yes/no, on/off; anything else stops startup.
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
 _TRUE = {'1', 'true', 'yes', 'on'}
@@ -81,8 +82,10 @@ class Config:
         try:
             from dotenv import load_dotenv
         except ImportError:
-            # Running in a container with env vars already set; dotenv is optional.
-            return
+            # Ignoring the file could turn off the dry-run it asks for.
+            raise ValueError(
+                f"{path} exists but python-dotenv is not installed, so it can't "
+                "be read") from None
         # override=False so real environment always wins over .env
         load_dotenv(path, override=False)
 
@@ -160,6 +163,9 @@ class Config:
                 raise ValueError("API key is still a placeholder")
         if self._config['sync']['interval'] <= 0:
             raise ValueError("SYNC_INTERVAL must be positive")
+        if self._config['sync']['interval'] > threading.TIMEOUT_MAX:
+            # The wait between cycles would raise, after a full sync.
+            raise ValueError("SYNC_INTERVAL is too large")
         if self._config['logging']['level'] not in {
             'DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'
         }:
@@ -171,7 +177,8 @@ class Config:
     # ----- accessors -----
     @property
     def immich_url(self) -> str:
-        return self._config['immich']['url'].rstrip('/')
+        """Server URL without a trailing '/' or '/api' (the client adds /api)."""
+        return self._config['immich']['url'].rstrip('/').removesuffix('/api')
 
     @property
     def immich_api_keys(self) -> List[str]:

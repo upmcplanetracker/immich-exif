@@ -2,9 +2,17 @@
 #
 # SAFETY-RELEVANT BEHAVIOR:
 #   * EXIF_DRY_RUN=1 (default 0) — log every intended command, write nothing.
-#   * EXIF_KEEP_BACKUPS=1 (default 1) — retain a <file>_original backup.
+#   * EXIF_KEEP_BACKUPS=1 (default 1) — retain a <file>_original backup. It is
+#     made as a hard link before ExifTool runs, so the photo is never absent
+#     from its own path (ExifTool's own backup renames it away first).
+#   * A write is flushed to disk before it is reported as done, so the state
+#     file can't outlive it in a power cut.
 #   * Keywords: only keywords that are BOTH on disk AND in
 #     previous_metadata['albums'] are removable. Anything else is preserved.
+#   * ExifTool drops tags a format can't hold without an error, so each format
+#     gets tags it can store: album keywords go to XMP:Subject where IPTC is
+#     not possible (HEIC, AVIF, WebP, GIF, JXL, CR3, videos), video favorites
+#     to XMP:Rating, video GPS to QuickTime:GPSCoordinates.
 #   * GPS: written with abs(value) + explicit N/S/E/W Ref tags.
 #   * Dates: ISO 8601 is normalized to EXIF 'YYYY:MM:DD HH:MM:SS'. Photos keep
 #     their local wall clock plus OffsetTime*; QuickTime dates are written
@@ -16,6 +24,8 @@
 #     reported as skipped-unwriteable so they do not stall sync progress.
 #   * A pass that ExifTool reports as "unchanged" (the values were already
 #     there) counts as done; the next pass still runs.
+#   * ExifTool dying or hanging mid-command raises instead of blocking; the
+#     process is replaced for the next file.
 #   * If the current keywords/names cannot be read from the file, the write
 #     fails (and is retried) instead of guessing; adds are idempotent.
 #   * Immich's stored checksum is never touched. It must keep matching the
@@ -26,6 +36,7 @@
 #     crashes Immich's AssetExtractMetadata job (hasTaggedFaces).
 import logging
 import os
+import select
 import shutil
 import tempfile
 import time
@@ -33,6 +44,8 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from exiftool import ExifToolHelper
+from exiftool import exiftool as _exiftool_module
+from exiftool.exceptions import ExifToolExecuteError
 
 from .config import env_bool as _env_bool
 from .face_fetcher import face_names
@@ -92,6 +105,19 @@ VIDEO_EXTENSIONS = {
 
 HEIC_FAMILY_EXTENSIONS = {'.heic', '.heif', '.hif'}
 
+# Photo formats ExifTool can't store IPTC in. It reports success anyway, so
+# keywords for these go to XMP:Subject.
+NO_IPTC_EXTENSIONS = HEIC_FAMILY_EXTENSIONS | {
+    '.avif', '.webp', '.gif', '.jxl', '.cr3',
+}
+
+# Formats that hold XMP but no EXIF: GPS and dates go to XMP too.
+XMP_ONLY_EXTENSIONS = {'.gif'}
+
+# Give up on an ExifTool command after this long without any output. Large
+# videos on slow storage are silent for many minutes, so this is generous.
+EXIFTOOL_IDLE_TIMEOUT_SECONDS = 3600.0
+
 # ExifTool writes to '<file>_exiftool_tmp' and refuses to start if one is
 # already there. One older than this was left by a killed run.
 STALE_EXIFTOOL_TMP_SECONDS = 600
@@ -99,6 +125,40 @@ STALE_EXIFTOOL_TMP_SECONDS = 600
 
 class KeywordReadError(Exception):
     """The current list-tag values could not be read from a file."""
+
+
+class ExifToolProcessError(Exception):
+    """The ExifTool process died or stopped answering mid-command."""
+
+
+def _read_until(fd: int, b_endswith: bytes, block_size: int) -> bytes:
+    """Read *fd* until the data ends with *b_endswith* (ignoring whitespace).
+
+    Replaces PyExifTool's reader, which never checks for end-of-file: when
+    ExifTool is killed (out of memory, for example) it spins forever at 100%
+    CPU and the sync never continues.
+
+    Raises:
+        ExifToolProcessError: end-of-file, or no output for
+            EXIFTOOL_IDLE_TIMEOUT_SECONDS.
+    """
+    data = bytearray()
+    tail = len(b_endswith) + 4
+    while not bytes(data[-tail:]).strip().endswith(b_endswith):
+        ready, _, _ = select.select([fd], [], [], EXIFTOOL_IDLE_TIMEOUT_SECONDS)
+        if not ready:
+            raise ExifToolProcessError(
+                f"no output from ExifTool for {EXIFTOOL_IDLE_TIMEOUT_SECONDS:.0f}s")
+        chunk = os.read(fd, block_size)
+        if not chunk:
+            raise ExifToolProcessError("ExifTool exited unexpectedly")
+        data += chunk
+    return bytes(data)
+
+
+# PyExifTool offers no hook for this. tests/test_boundaries_2.py kills a real
+# ExifTool process, so an upgrade that renames the function fails CI.
+_exiftool_module._read_fd_endswith = _read_until
 
 
 def _fsync_file(path: str) -> None:
@@ -147,6 +207,83 @@ def _atomic_copy(src: str, dst: str) -> None:
         raise
     _fsync_dir(directory)
 
+
+def _ensure_backup(file_path: str) -> bool:
+    """Make sure '<file>_original' exists; never replace an existing one.
+
+    A hard link is instant, takes no space until the photo is rewritten, and
+    leaves the photo in place. Filesystems without hard links get a copy.
+
+    Returns:
+        True if this call created the backup.
+    """
+    backup_path = file_path + '_original'
+    try:
+        os.link(file_path, backup_path)
+    except FileExistsError:
+        logger.debug("Keeping existing backup: %s", backup_path)
+        return False
+    except OSError as e:
+        # lstat, not exists(): exists() answers False on an I/O error, which
+        # would replace the one true original.
+        try:
+            os.lstat(backup_path)
+            return False
+        except FileNotFoundError:
+            pass
+        logger.debug("Hard link not possible for %s (%s); copying", file_path, e)
+        _atomic_copy(file_path, backup_path)
+    else:
+        _fsync_dir(os.path.dirname(backup_path))
+    logger.info("Original file backup created: %s", backup_path)
+    return True
+
+
+def _is_readable(path: str) -> bool:
+    """Read *path* to the end; False on any I/O error.
+
+    Tells a damaged file (ExifTool will never write it) from storage that is
+    failing right now (retry later).
+    """
+    try:
+        with open(path, 'rb') as handle:
+            while handle.read(1024 * 1024):
+                pass
+    except OSError as e:
+        logger.warning("Could not read %s: %s", path, e)
+        return False
+    return True
+
+
+def recover_interrupted_write(file_path: str) -> bool:
+    """Put back a photo that a killed ExifTool left without its own name.
+
+    ExifTool's own backup mode (used by v1.2.0 and earlier) renames the photo to
+    '<file>_original' and then its temp file to '<file>'. Killed in between,
+    both side files exist and the photo is gone from its path. Only that exact
+    combination is touched: a backup alone means the photo was deleted.
+
+    Returns:
+        True if *file_path* was restored. The backup is kept.
+    """
+    original, tmp = file_path + '_original', file_path + '_exiftool_tmp'
+    if os.path.lexists(file_path) or not (
+            os.path.isfile(original) and os.path.isfile(tmp)):
+        return False
+    try:
+        try:
+            os.link(original, file_path)
+        except FileExistsError:
+            return True
+        except OSError:
+            _atomic_copy(original, file_path)
+        os.unlink(tmp)
+    except OSError as e:
+        logger.error("Could not restore %s from its backup: %s", file_path, e)
+        return os.path.isfile(file_path)
+    logger.warning("Restored %s from its _original backup after an "
+                   "interrupted write", file_path)
+    return True
 
 
 class ExifWriter:
@@ -205,6 +342,29 @@ class ExifWriter:
             except Exception as e:
                 logger.debug("ExifTool terminate failed: %s", e)
             self._et = None
+
+    def _discard_et(self) -> None:
+        """Kill the current ExifTool process; the next command starts a new one.
+
+        Used after it died or lost sync, when a polite terminate() could
+        block on a process that no longer answers.
+        """
+        et, self._et = self._et, None
+        process = getattr(et, '_process', None)
+        if process is None:
+            return
+        try:
+            process.kill()
+            process.wait(timeout=5)
+        except Exception as e:
+            logger.debug("Killing ExifTool failed: %s", e)
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            try:
+                pipe.close()
+            except OSError:
+                pass  # stdin may still hold a command for the dead process
+        # Stops PyExifTool's destructor from talking to the dead process.
+        et._running = False
 
     # ----- public API -----
     @staticmethod
@@ -275,27 +435,54 @@ class ExifWriter:
             'looks more like a ',
             'bad format ',
             'format error in file',
+            'file format error',
+            'file is empty',
             'error reading file',
             # ExifTool emits "Error reading image data" for corrupt TIFF/JPEG blobs
             'error reading image data',
             'unknown file type',
             'corrupt ',
+            'corrupted ',
             # Truncated IFD chains (e.g. "Truncated ExifIFD directory")
             'truncated ',
         )
         return any(marker in lower for marker in markers)
 
+    @classmethod
+    def _is_permanent_rejection(cls, file_path: str,
+                                stderr_text: Optional[str]) -> bool:
+        """True if the file itself is bad, rather than the disk under it."""
+        return (cls._is_format_or_structure_rejection(stderr_text)
+                and _is_readable(file_path))
+
     @staticmethod
     def _is_unchanged_without_error(
         result: Optional[str], stderr_text: Optional[str]
     ) -> bool:
-        """Return True when ExifTool reports 0 updated / unchanged with no error."""
-        if stderr_text and stderr_text.strip():
+        """Return True when ExifTool reports 0 updated / unchanged with no error.
+
+        Warnings don't count as errors: running the same command again would
+        give the same answer, so retrying forever gains nothing.
+        """
+        if stderr_text and any(line.strip().lower().startswith('error')
+                               for line in stderr_text.splitlines()):
             return False
         if not result or not isinstance(result, str):
             return False
         lower = result.lower()
         return '0 image files updated' in lower and 'unchanged' in lower
+
+    @staticmethod
+    def _log_write_warnings(file_path: str, stderr_text: Any) -> None:
+        """Log warnings from a command that succeeded.
+
+        ExifTool skips a tag it can't write (bad value, wrong format), writes
+        the rest and exits 0, so this is the only trace of the lost tag.
+        """
+        lines = [line.strip() for line in str(stderr_text or '').splitlines()
+                 if line.strip() and '[minor]' not in line.lower()]
+        if lines:
+            logger.warning("ExifTool warning for %s: %s", file_path, ' | '.join(lines))
 
     def write_metadata(self, file_path: str, metadata: Dict[str, Any],
                        previous_metadata: Optional[Dict[str, Any]] = None) -> bool:
@@ -332,6 +519,11 @@ class ExifWriter:
             params = self._build_params(
                 file_path, metadata, previous, is_video_file)
         except KeywordReadError as e:
+            if self._is_permanent_rejection(
+                    file_path, self._extract_stderr(e.__cause__)):
+                self.last_write_skipped_format = True
+                logger.warning("Skipping unreadable file %s: %s", file_path, e)
+                return False
             # Without the file's current values, adds could duplicate and
             # removals would be skipped. Fail so the asset is retried.
             logger.error("Not writing %s: %s", file_path, e)
@@ -363,13 +555,46 @@ class ExifWriter:
         if not self._clear_stale_exiftool_tmp(file_path):
             return False
 
+        backup_created = False
+        if self._keep_backups:
+            try:
+                backup_created = _ensure_backup(file_path)
+            except OSError as e:
+                logger.error("Not writing %s: could not back it up: %s", file_path, e)
+                return False
+
         ok = self._perform_write_passes(
-            file_path, params, tag_dict, force_overwrite=not self._keep_backups
+            file_path, params, tag_dict, force_overwrite=True
         )
         # A failed second pass can follow a successful first pass, so the
         # file may have changed even when ok is False.
         self.last_write_modified_file = self._last_passes_modified
+
+        if backup_created and not self._last_passes_modified:
+            self._drop_unused_backup(file_path)
+        if self._last_passes_modified:
+            try:
+                _fsync_file(file_path)
+            except OSError as e:
+                logger.error("Could not flush %s to disk: %s", file_path, e)
+                return False
+            _fsync_dir(os.path.dirname(file_path))
         return ok
+
+    @staticmethod
+    def _drop_unused_backup(file_path: str) -> None:
+        """Remove a backup made for a write that then changed nothing.
+
+        A hard-linked one is only removed while it is still the same file as
+        the photo; anything else is kept.
+        """
+        backup_path = file_path + '_original'
+        try:
+            photo, backup = os.stat(file_path), os.stat(backup_path)
+            if (photo.st_dev, photo.st_ino) == (backup.st_dev, backup.st_ino):
+                os.unlink(backup_path)
+        except OSError as e:
+            logger.debug("Leaving backup %s: %s", backup_path, e)
 
     @staticmethod
     def _clear_stale_exiftool_tmp(file_path: str) -> bool:
@@ -454,12 +679,7 @@ class ExifWriter:
                 # Like ExifTool, keep the first backup: it is the file as it
                 # was before immich-exif ever wrote to it (see README,
                 # "Stopping immich-exif").
-                backup_path = file_path + '_original'
-                if os.path.exists(backup_path):
-                    logger.debug("Keeping existing backup: %s", backup_path)
-                else:
-                    _atomic_copy(file_path, backup_path)
-                    logger.info("Original file backup created: %s", backup_path)
+                _ensure_backup(file_path)
 
             # Flush the new bytes before the rename so a power cut can't
             # leave an empty file under the original name.
@@ -516,8 +736,10 @@ class ExifWriter:
                 logger.debug("ExifTool execute %s", cli_params)
                 result = self._get_et().execute(*cli_params)
             except Exception as e:
+                if not isinstance(e, ExifToolExecuteError):
+                    self._discard_et()
                 stderr_val = self._extract_stderr(e)
-                if self._is_format_or_structure_rejection(stderr_val):
+                if self._is_permanent_rejection(file_path, stderr_val):
                     self.last_write_skipped_format = True
                     logger.warning(
                         "Skipping unwriteable/mislabeled file %s: %s",
@@ -534,6 +756,7 @@ class ExifWriter:
                 ok = False
             else:
                 stderr_val = getattr(self._get_et(), '_last_stderr', None)
+                self._log_write_warnings(file_path, stderr_val)
                 if self._is_unchanged_without_error(result, stderr_val):
                     # The values were already in the file (e.g. clearing a
                     # tag that is absent, or a retry after an interrupted
@@ -542,7 +765,7 @@ class ExifWriter:
                     logger.debug("ExifTool left %s unchanged (values already "
                                  "present)", file_path)
                 elif self._is_failure(result):
-                    if self._is_format_or_structure_rejection(stderr_val):
+                    if self._is_permanent_rejection(file_path, stderr_val):
                         self.last_write_skipped_format = True
                         logger.warning(
                             "Skipping unwriteable/mislabeled file %s: %s",
@@ -583,11 +806,12 @@ class ExifWriter:
                     )
                     result = self._get_et().execute(*cli_params)
                     stderr_val = getattr(self._get_et(), '_last_stderr', None)
+                    self._log_write_warnings(file_path, stderr_val)
                     if self._is_unchanged_without_error(result, stderr_val):
                         logger.debug("ExifTool left %s unchanged on description "
                                      "write (already present)", file_path)
                     elif self._is_failure(result):
-                        if self._is_format_or_structure_rejection(stderr_val):
+                        if self._is_permanent_rejection(file_path, stderr_val):
                             self.last_write_skipped_format = True
                             logger.warning(
                                 "Skipping unwriteable/mislabeled file on description "
@@ -606,8 +830,10 @@ class ExifWriter:
                     else:
                         self._last_passes_modified = True
             except Exception as e:
+                if not isinstance(e, ExifToolExecuteError):
+                    self._discard_et()
                 stderr_val = self._extract_stderr(e)
-                if self._is_format_or_structure_rejection(stderr_val):
+                if self._is_permanent_rejection(file_path, stderr_val):
                     self.last_write_skipped_format = True
                     logger.warning(
                         "Skipping unwriteable/mislabeled file on description "
@@ -629,10 +855,14 @@ class ExifWriter:
             logger.debug("EXIF updated for %s", file_path)
         return ok
 
-    def _extract_stderr(self, exception: Exception) -> Optional[str]:
+    @staticmethod
+    def _extract_stderr(exception: Optional[BaseException]) -> Optional[str]:
+        """Return the stderr carried by *exception* itself.
+
+        Never the helper's last stderr: that belongs to an earlier command,
+        possibly on another file, and could mark this one unwriteable.
+        """
         stderr = getattr(exception, 'stderr', None)
-        if stderr is None and self._et is not None:
-            stderr = getattr(self._et, '_last_stderr', None)
         if stderr is None:
             return None
         return str(stderr)
@@ -707,8 +937,9 @@ class ExifWriter:
         params: List[str] = []
         params.extend(self._keyword_params(file_path, metadata, previous, is_video))
         params.extend(self._favorite_params(metadata, previous, is_video))
-        params.extend(self._location_params(metadata, previous))
-        params.extend(self._datetime_params(metadata, previous, is_video))
+        xmp_only = os.path.splitext(file_path.lower())[1] in XMP_ONLY_EXTENSIONS
+        params.extend(self._location_params(metadata, previous, is_video, xmp_only))
+        params.extend(self._datetime_params(metadata, previous, is_video, xmp_only))
         params.extend(self._face_params(file_path, metadata, previous, is_video))
         return params
 
@@ -742,8 +973,18 @@ class ExifWriter:
         if current == prev:
             return []
 
-        tag = 'XMP:Subject' if is_video else 'IPTC:Keywords'
+        tag = ('XMP:Subject' if is_video or self._lacks_iptc(file_path)
+               else 'IPTC:Keywords')
         return self._list_tag_params(file_path, tag, current, prev)
+
+    def _lacks_iptc(self, file_path: str) -> bool:
+        """True if ExifTool can't store IPTC in this photo.
+
+        JPEG data under a .heic name is written as JPEG, so it can.
+        """
+        ext = os.path.splitext(file_path.lower())[1]
+        return (ext in NO_IPTC_EXTENSIONS
+                and not self._needs_jpeg_extension_override(file_path))
 
     def _list_tag_params(self, file_path: str, tag: str,
                          current: List[str], prev: List[str]) -> List[str]:
@@ -787,8 +1028,14 @@ class ExifWriter:
             tags_to_read.append('XMP-dc:Subject')
 
         try:
-            result = self._get_et().get_tags(file_path, tags=tags_to_read)
+            # JSONQ quotes every value. Plain JSON turns an album named
+            # "2024.10" into the number 2024.1, which then never matches.
+            result = self._get_et().get_tags(
+                file_path, tags=tags_to_read,
+                params=['-api', 'StructFormat=JSONQ'])
         except Exception as e:
+            if not isinstance(e, ExifToolExecuteError):
+                self._discard_et()
             raise KeywordReadError(
                 f"could not read {tag} from the file: {e}") from e
         if not result or not isinstance(result[0], dict):
@@ -823,12 +1070,14 @@ class ExifWriter:
         prev = bool(previous.get('is_favorite', False))
         if cur == prev:
             return []
-        tag = 'QuickTime:Rating' if is_video else 'XMP:Rating'
-        return [f'-{tag}=5' if cur else f'-{tag}=']
+        # QuickTime:Rating is a content advisory and rejects 5, so videos use
+        # XMP too. '-=5' removes only our own 5, not a rating set since.
+        return ['-XMP:Rating=5' if cur else '-XMP:Rating-=5']
 
     @staticmethod
-    def _location_params(metadata: Dict[str, Any],
-                         previous: Dict[str, Any]) -> List[str]:
+    def _location_params(metadata: Dict[str, Any], previous: Dict[str, Any],
+                         is_video: bool = False,
+                         xmp_only: bool = False) -> List[str]:
         lat, lon = metadata.get('latitude'), metadata.get('longitude')
         p_lat, p_lon = previous.get('latitude'), previous.get('longitude')
         if lat == p_lat and lon == p_lon:
@@ -845,6 +1094,10 @@ class ExifWriter:
                 logger.warning("GPS out of range lat=%r lon=%r; skipping",
                                lat, lon)
                 return []
+            if is_video:
+                return [f'-QuickTime:GPSCoordinates={lat_f}, {lon_f}']
+            if xmp_only:
+                return [f'-XMP:GPSLatitude={lat_f}', f'-XMP:GPSLongitude={lon_f}']
             lat_ref = 'N' if lat_f >= 0 else 'S'
             lon_ref = 'E' if lon_f >= 0 else 'W'
             return [
@@ -854,6 +1107,10 @@ class ExifWriter:
                 f'-GPS:GPSLongitudeRef={lon_ref}',
             ]
 
+        if is_video:
+            return ['-QuickTime:GPSCoordinates=']
+        if xmp_only:
+            return ['-XMP:GPSLatitude=', '-XMP:GPSLongitude=']
         return [
             '-GPS:GPSLatitude=', '-GPS:GPSLatitudeRef=',
             '-GPS:GPSLongitude=', '-GPS:GPSLongitudeRef=',
@@ -882,7 +1139,8 @@ class ExifWriter:
             dt = datetime.fromisoformat(s.replace('Z', '+00:00'))
             if to_utc and dt.utcoffset() is not None:
                 dt = dt.astimezone(timezone.utc)
-            exif_str = dt.strftime('%Y:%m:%d %H:%M:%S')
+            # Not strftime('%Y'): it drops the leading zeros of years < 1000.
+            exif_str = f"{dt.year:04d}:{dt.strftime('%m:%d %H:%M:%S')}"
             offset: Optional[str] = None
             if dt.utcoffset() is not None:
                 total_secs = int(dt.utcoffset().total_seconds())
@@ -891,13 +1149,13 @@ class ExifWriter:
                 m = remainder // 60
                 offset = f'{sign}{h:02d}:{m:02d}'
             return exif_str, offset
-        except ValueError:
+        except (ValueError, OverflowError):
             logger.warning(
                 "Cannot normalize datetime %r; skipping date write", raw)
             return '', None
 
     def _datetime_params(self, metadata: Dict[str, Any], previous: Dict[str, Any],
-                         is_video: bool) -> List[str]:
+                         is_video: bool, xmp_only: bool = False) -> List[str]:
         cur_raw = metadata.get('date_time', '') or ''
         prev_raw = previous.get('date_time', '') or ''
         if cur_raw == prev_raw:
@@ -917,6 +1175,10 @@ class ExifWriter:
                 '-QuickTime:CreateDate=',
                 '-QuickTime:ModifyDate=',
             ]
+
+        if xmp_only:
+            value = f"{cur}{offset or ''}" if cur else ''
+            return [f'-XMP-exif:DateTimeOriginal={value}']
 
         if cur:
             params = [f'-EXIF:DateTimeOriginal={cur}', f'-EXIF:CreateDate={cur}']

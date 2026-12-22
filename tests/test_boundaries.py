@@ -45,7 +45,7 @@ class _FakeEt:
         self.calls.append(params)
         return self.results.pop(0)
 
-    def get_tags(self, path, tags):
+    def get_tags(self, path, tags, params=None):
         return [dict(self.keywords)]
 
 

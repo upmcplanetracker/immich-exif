@@ -1,0 +1,63 @@
+name: CI
+
+# Runs on every pull request and push to main, before every image publish
+# (called by build-image.yml), and by hand. update-exiftool.yml starts it for
+# its own PRs, because GitHub doesn't run workflows for PRs opened with
+# GITHUB_TOKEN.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same PR replaces its running check; nothing else does.
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # Oldest supported Python. Tests that need ExifTool are skipped here.
+  python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.10"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      # Errors only (syntax, undefined names, unused imports), not style.
+      - run: ruff check --select E9,F src tests
+      - run: python -m unittest discover -s tests -t .
+
+  # The real thing: the image we ship, with its Python and pinned ExifTool,
+  # under the restrictions compose.yml documents.
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          tags: immich-exif:ci
+          provenance: false
+          cache-from: type=gha
+      - name: Run tests in the image
+        run: |
+          docker run --rm --read-only --tmpfs /tmp --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -v "$PWD/tests:/app/tests:ro" \
+            immich-exif:ci python -m unittest discover -s tests -t .
+      - name: Missing configuration exits with an error
+        run: |
+          status=0
+          docker run --rm immich-exif:ci || status=$?
+          test "$status" -eq 1

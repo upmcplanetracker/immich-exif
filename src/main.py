@@ -1,3 +1,5 @@
+import errno
+import fcntl
 import glob
 import json
 import logging
@@ -9,12 +11,12 @@ import sys
 import threading
 import time
 import traceback
-from typing import List, Mapping, Optional
+from typing import IO, List, Mapping, Optional
 
 from .config import Config
 from .exif_writer import ExifWriter
 from .heartbeat import Heartbeat, format_time
-from .immich_client import ImmichApiClient
+from .immich_client import ImmichApiClient, SyncInterrupted
 from .state_manager import StateLoadError, StateManager
 from .sync_engine import SyncEngine
 
@@ -120,13 +122,19 @@ def _stored_owner(path: str) -> Optional[str]:
     """Return the owner_id recorded in a state file.
 
     Returns "" when the file records no owner (pre-owner-scoping), and None
-    when it is missing or unreadable (never migrated).
+    when it is missing or not valid state (never migrated).
+
+    Raises:
+        StateLoadError: it could not be read. Treating that as missing would
+            start this user from empty state and never migrate the file.
     """
     try:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return None
+    except OSError as exc:
+        raise StateLoadError(f"Could not read state file {path}: {exc}") from exc
     if not isinstance(data, dict):
         return None
     owner = data.get("owner_id")
@@ -170,6 +178,34 @@ def resolve_state_path(base_path: str, owner_id: str, account_number: int,
     return target
 
 
+def lock_state(base_path: str, logger: logging.Logger) -> Optional[IO[str]]:
+    """Take the single-instance lock for this state folder.
+
+    Two containers sharing a state folder would overwrite each other's state
+    and delete each other's temp files in the middle of a write. The kernel
+    drops the lock when the process ends, however it ends.
+
+    Returns:
+        The open lock file (keep it), or None where the filesystem has no locks.
+
+    Raises:
+        RuntimeError: another instance holds the lock.
+    """
+    os.makedirs(os.path.dirname(base_path) or ".", exist_ok=True)
+    handle = open(base_path + ".lock", "a", encoding="utf-8")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        if exc.errno in (errno.EWOULDBLOCK, errno.EACCES):
+            raise RuntimeError(
+                f"Another immich-exif is already using {base_path}") from exc
+        logger.warning("No file locking on the state folder (%s); make sure "
+                       "only one immich-exif uses it", exc)
+        return None
+    return handle
+
+
 def remove_stale_state_temps(base_path: str, logger: logging.Logger) -> None:
     """Delete temp files left in the state folder by a killed save."""
     state_dir = os.path.dirname(base_path) or "."
@@ -186,6 +222,7 @@ def main() -> int:
     logger = None
     exif_writer = None
     heartbeat = None
+    state_lock = None
     exit_code = 0
     stop_event = threading.Event()
 
@@ -224,6 +261,7 @@ def main() -> int:
         logger.info("=" * 60)
 
         if not config.dry_run:
+            state_lock = lock_state(config.state_file, logger)
             remove_stale_state_temps(config.state_file, logger)
         exif_writer = ExifWriter(
             dry_run=config.dry_run,
@@ -248,6 +286,8 @@ def main() -> int:
                 len(api_keys),
             )
 
+            synced_owners: set[str] = set()
+
             # Each key is a separate user identity, not a failover credential.
             for account_number, api_key in enumerate(api_keys, start=1):
                 if stop_event.is_set():
@@ -260,7 +300,8 @@ def main() -> int:
 
                 try:
                     # Pass exactly one key to this account's client.
-                    client = ImmichApiClient(config.immich_url, [api_key])
+                    client = ImmichApiClient(
+                        config.immich_url, [api_key], stop_event=stop_event)
 
                     # Resolve the Immich display name for this key once up front
                     # so every subsequent log line identifies the account by name
@@ -270,6 +311,8 @@ def main() -> int:
                     # account is skipped.
                     try:
                         user_info = client.get_current_user()
+                    except SyncInterrupted:
+                        break
                     except Exception as exc:
                         logger.error(
                             "Account %d (key suffix ...%s): could not look up "
@@ -291,6 +334,12 @@ def main() -> int:
                         or user_info.get('email')
                         or account_name
                     )
+                    if owner_id in synced_owners:
+                        logger.warning(
+                            "Account %d/%d [%s]: another key already synced this "
+                            "user; remove the extra key",
+                            account_number, len(api_keys), account_name)
+                        continue
                     state_path = resolve_state_path(
                         config.state_file, owner_id, account_number,
                         config.dry_run, logger,
@@ -327,6 +376,7 @@ def main() -> int:
 
                     account_start = time.time()
                     processed, errors = engine.run_sync(stop_event=stop_event)
+                    synced_owners.add(owner_id)
                     duration = time.time() - account_start
 
                     state_manager.update_stats(
@@ -412,6 +462,8 @@ def main() -> int:
                 exif_writer.close()
             except Exception:
                 pass
+        if state_lock is not None:
+            state_lock.close()
         if logger:
             logger.info("Shutdown complete")
     return exit_code
