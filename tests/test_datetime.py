@@ -122,6 +122,7 @@ class DatetimeParamsTests(unittest.TestCase):
                 "-EXIF:DateTimeOriginal=2025:02:18 10:22:20",
                 "-EXIF:CreateDate=2025:02:18 10:22:20",
                 "-EXIF:OffsetTimeOriginal=+07:00",
+                "-EXIF:OffsetTimeDigitized=+07:00",
                 "-EXIF:OffsetTime=+07:00",
             ],
         )

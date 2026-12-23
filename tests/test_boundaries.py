@@ -78,13 +78,10 @@ class ExifWriterBoundaryTests(unittest.TestCase):
         with open(self.photo, "wb") as fh:
             fh.write(b"\xff\xd8\xff\xe0 jpeg")
 
-    def test_unchanged_first_pass_still_writes_description(self):
-        # Clearing an absent Rating gives "unchanged"; the description pass
-        # used to be skipped and the asset recorded as done (silent loss).
-        fake = _FakeEt([
-            "    0 image files updated\n    1 image files unchanged",
-            "    1 image files updated",
-        ])
+    def test_everything_is_written_by_one_command(self):
+        # With a second command for the description, a failure in between left
+        # half of the changes in the file without the state knowing.
+        fake = _FakeEt(["    1 image files updated"])
         writer = _writer_with(fake)
         ok = writer.write_metadata(
             self.photo,
@@ -92,7 +89,10 @@ class ExifWriterBoundaryTests(unittest.TestCase):
             {"is_favorite": True, "description": ""},
         )
         self.assertTrue(ok)
-        self.assertEqual(len(fake.calls), 2, "description pass must run")
+        self.assertEqual(len(fake.calls), 1)
+        command = " ".join(fake.calls[0])
+        self.assertIn("-XMP:Rating-=5", command)
+        self.assertIn("-XMP:Description<=", command)
         self.assertFalse(writer.last_write_skipped_format)
         self.assertTrue(writer.last_write_modified_file)
 
@@ -145,7 +145,7 @@ class ExifWriterBoundaryTests(unittest.TestCase):
                 fh.write(b"+tags")
             return True
 
-        with mock.patch.object(writer, "_perform_write_passes", side_effect=passes), \
+        with mock.patch.object(writer, "_perform_write", side_effect=passes), \
                 self.assertLogs("src.exif_writer", level="WARNING"):
             self.assertTrue(writer._write_jpeg_with_extension_override(
                 heic, ["-XMP:Rating=5"], {}))
@@ -205,6 +205,8 @@ class FaceFetcherTests(unittest.TestCase):
 class ImmichClientBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.client = ImmichApiClient("http://immich.invalid", ["key"], max_retries=0)
+        self.client._visibilities = [None]  # as for Immich 3
+        self.client._check_album_filter = lambda: None
         self.addCleanup(self.client.close)
 
     def _respond(self, *responses):

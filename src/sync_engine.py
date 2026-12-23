@@ -44,6 +44,11 @@ MAX_CONSECUTIVE_API_FAILURES = 5
 # asking for the rest of the run.
 MAX_CONSECUTIVE_FACE_FAILURES = 5
 
+# Leave a file alone for this long after its last change. Something may still
+# be copying it into an External Library: ExifTool would replace it with a
+# tagged copy of the part that has arrived, and the rest would be lost.
+SETTLE_SECONDS = 60.0
+
 # Fixed-offset zone names as Immich stores them in exifInfo.timeZone,
 # e.g. "UTC+7", "UTC-5", "UTC+5:30", "UTC+05:30" (also "GMT+…" or a bare
 # "+07:00"). IANA names such as "Asia/Bangkok" are handled separately.
@@ -163,6 +168,8 @@ class ProcessResult(Enum):
     # The file Immich reports is not present here (library not mounted, NFS
     # down, mapping wrong). Retried via the pending queue, not an error.
     FILE_MISSING = "file_missing"
+    # Changed moments ago, so it may still be being copied. Not an error.
+    STILL_CHANGING = "still_changing"
     # Only its face names are outstanding and face lookups are failing.
     FACES_PENDING = "faces_pending"
     ERROR = "error"
@@ -202,12 +209,14 @@ class SyncEngine:
         owner_id: Optional[str] = None,
         full_scan_interval: int = 0,
         on_progress: Optional[Callable[[], None]] = None,
+        settle_seconds: float = 0,
     ):
         """
         Args:
             full_scan_interval: Seconds after which a run lists every asset
                 instead of only those Immich reports as changed. 0 is never.
             on_progress: Called after each asset (for the health check).
+            settle_seconds: Put off files changed less than this long ago.
             owner_id: Immich user ID of the account behind ``client``'s API
                 key. If omitted, it is looked up via ``/api/users/me`` on the
                 first sync. Only assets owned by this user are processed.
@@ -215,6 +224,7 @@ class SyncEngine:
         self.client = client
         self.owner_id: Optional[str] = owner_id
         self.full_scan_interval = full_scan_interval
+        self.settle_seconds = settle_seconds
         self._on_progress = on_progress or (lambda: None)
         # Whether the last run_sync() got through its list (or was asked to
         # stop). Assets that failed one by one don't count against it.
@@ -232,6 +242,8 @@ class SyncEngine:
         # Asset IDs found this run by the search or the album diff (as
         # opposed to only being in the pending queue).
         self._fresh_candidates: set[str] = set()
+        # Those found by the search, i.e. changed in Immich itself.
+        self._updated_assets: set[str] = set()
         self.exif_writer = exif_writer
         self.state_manager = state_manager
         # Keep the persistence layer aligned with the writer even when tests
@@ -472,6 +484,8 @@ class SyncEngine:
                         self.state_manager.clear_pending(asset_id)
                 elif result is ProcessResult.ERROR:
                     self.state_manager.set_pending(asset_id, "error")
+                elif result is ProcessResult.STILL_CHANGING:
+                    self.state_manager.set_pending(asset_id, "not_reached")
                 # FILE_MISSING sets its own entry (with the path), and
                 # FACES_PENDING keeps the one it has.
 
@@ -514,6 +528,7 @@ class SyncEngine:
             "Skipped (not found / deleted): %d\n"
             "Skipped (owned by another user): %d\n"
             "File missing (retried next run): %d\n"
+            "File still changing (retried next run): %d\n"
             "Face names outstanding (retried next run): %d\n"
             "Errors (retried next run): %d\n"
             "Interrupted: %s\n"
@@ -528,6 +543,7 @@ class SyncEngine:
             counts[ProcessResult.ASSET_NOT_FOUND],
             self._other_owner_skipped,
             counts[ProcessResult.FILE_MISSING],
+            counts[ProcessResult.STILL_CHANGING],
             len(self._faces_unknown),
             errors,
             "Yes" if interrupted else "No",
@@ -657,6 +673,8 @@ class SyncEngine:
                 continue
             asset_ids.add(asset_id)
 
+        self._updated_assets = set(asset_ids)
+
         # Check both current album members and cached assets. The second group
         # is important: it detects an asset removed from its last album.
         cached_ids = self.state_manager.get_asset_ids()
@@ -677,16 +695,17 @@ class SyncEngine:
     def _process_asset(
         self, asset_id: str, asset_album_map: Dict[str, List[str]]
     ) -> ProcessResult:
-        pending = self.state_manager.get_pending().get(asset_id)
+        pending = self.state_manager.get_pending_entry(asset_id)
         if (
             pending is not None
             and pending.get("reason") == "file_missing"
             and pending.get("path")
-            and asset_id not in self._fresh_candidates
+            and asset_id not in self._updated_assets
             and not self._file_present(pending["path"])
         ):
             # Unchanged in Immich and its file is still absent: skip the API
-            # call. (A change in Immich puts it back in the search results.)
+            # call. (A change in Immich puts it back in the search results.
+            # Album changes can wait: they are applied when the file is back.)
             logger.debug("Still missing: %s (asset %s)", pending["path"], asset_id)
             return ProcessResult.FILE_MISSING
         if (
@@ -743,6 +762,14 @@ class SyncEngine:
                 self.state_manager.remove_asset_metadata(asset_id)
             return ProcessResult.SKIPPED_OTHER_OWNER
 
+        if asset.get("isTrashed"):
+            # Its albums no longer list it, which would read as "take the album
+            # names out of the file". Restoring it puts it back in the search.
+            logger.debug("Asset %s is in Immich's trash; skipping", asset_id)
+            if not self.exif_writer.dry_run:
+                self.state_manager.mark_not_found(asset_id)
+            return ProcessResult.ASSET_NOT_FOUND
+
         if not self.exif_writer.dry_run:
             self.state_manager.clear_not_found(asset_id)
         previous = self.state_manager.get_asset_metadata(asset_id) or {}
@@ -750,10 +777,18 @@ class SyncEngine:
 
         metadata = self._map_asset_to_metadata(asset, asset_album_map)
         # Never read "Immich doesn't know (yet)" as "delete it from the photo".
-        # exifInfo is absent until Immich has read the file; a capture date
-        # can be changed in Immich but not removed.
-        if asset.get("exifInfo") is None:
-            for field in ("description", "latitude", "longitude", "date_time"):
+        # exifInfo is absent until Immich has read the file, and a field that
+        # isn't sent at all (as opposed to null) was renamed or dropped by a
+        # newer version. A capture date can be changed in Immich but not removed.
+        exif = asset.get("exifInfo") or {}
+        for field, holder, key in (
+            ("is_favorite", asset, "isFavorite"),
+            ("description", exif, "description"),
+            ("latitude", exif, "latitude"),
+            ("longitude", exif, "longitude"),
+            ("date_time", exif, "dateTimeOriginal"),
+        ):
+            if key not in holder:
                 metadata[field] = previous.get(field, metadata[field])
         metadata["date_time"] = metadata["date_time"] or previous.get("date_time") or ""
 
@@ -774,7 +809,12 @@ class SyncEngine:
         if not changed and UNWRITTEN_KEY not in previous:
             return ProcessResult.SKIPPED
 
-        file_path = self._get_file_path(metadata.get("original_path", ""))
+        file_path = self._get_file_path(metadata["original_path"])
+        old_path = written.get("original_path")
+        if file_path and old_path and old_path != metadata["original_path"]:
+            old_file = self._get_file_path(old_path)
+            if old_file:
+                self.exif_writer.follow_move(old_file, file_path)
         if not changed and (
             not file_path or self._target_signature(file_path) == previous[UNWRITTEN_KEY]
         ):
@@ -815,6 +855,11 @@ class SyncEngine:
             self._record_unwritten(asset_id, metadata, file_path)
             return ProcessResult.SKIPPED_MISLABELED
 
+        if not sidecar and self._is_still_changing(file_path):
+            logger.info("%s changed less than %.0fs ago and may still be being "
+                        "copied; will retry next run", file_path, self.settle_seconds)
+            return ProcessResult.STILL_CHANGING
+
         # Immich's stored checksum is deliberately left as it is: it must keep
         # matching the file as uploaded, or phone apps stop recognising the
         # photo as backed up and upload it again as a new asset.
@@ -853,6 +898,16 @@ class SyncEngine:
         if getattr(self.exif_writer, "sidecar", False):
             file_path = self.exif_writer.target_path(file_path)
         return _file_signature(file_path)
+
+    def _is_still_changing(self, path: str) -> bool:
+        if not self.settle_seconds or self.exif_writer.dry_run:
+            return False
+        try:
+            age = time.time() - os.stat(path).st_mtime
+        except OSError:
+            return False  # the write reports it
+        # A date in the future is a wrong clock, not a copy in progress.
+        return 0 <= age < self.settle_seconds
 
     def _file_present(self, path: str) -> bool:
         """True if the photo is there, restoring it first if a killed ExifTool

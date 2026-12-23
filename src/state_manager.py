@@ -295,31 +295,36 @@ class StateManager:
         self._state["owner_id"] = owner_id if isinstance(owner_id, str) else None
 
         # Drop malformed entries one by one instead of failing every run on
-        # them (or discarding the whole cache).
-        dropped = 0
+        # them (or discarding the whole cache). They are queued, because an
+        # incremental search doesn't return assets that haven't changed.
+        dropped = []
         for asset_id, entry in asset_metadata.items():
             albums = entry.get("albums") if isinstance(entry, dict) else None
             if not isinstance(entry, dict) or not (
                 albums is None or (isinstance(albums, list)
                                    and all(isinstance(a, str) for a in albums))
             ):
-                dropped += 1
+                dropped.append(asset_id)
                 continue
             self._state["asset_metadata"][asset_id] = entry
         if dropped:
             self._rewrite = True
             logger.warning("Dropped %d malformed asset entries from state; those "
-                           "assets will be rechecked", dropped)
+                           "assets will be rechecked", len(dropped))
 
         pending = loaded.get("pending")
         if isinstance(pending, dict):
             for asset_id, info in pending.items():
-                if isinstance(info, dict) and info.get("reason") in _PENDING_REASONS:
-                    path = info.get("path")
-                    self._state["pending"][asset_id] = {
-                        "reason": info["reason"],
-                        "path": path if isinstance(path, str) else None,
-                    }
+                # An unknown reason (from a newer version) still means "retry".
+                info = info if isinstance(info, dict) else {}
+                reason, path = info.get("reason"), info.get("path")
+                self._state["pending"][asset_id] = {
+                    "reason": reason if reason in _PENDING_REASONS else "not_reached",
+                    "path": path if isinstance(path, str) else None,
+                }
+        for asset_id in dropped:
+            if asset_id not in self._state["pending"]:
+                self.set_pending(asset_id, "not_reached")
 
         self._load_stats(loaded.get("stats"))
         if loaded.get("tag_rules") != _TAG_RULES:
@@ -448,13 +453,17 @@ class StateManager:
         os.close(os.open(self.database_path, os.O_CREAT | os.O_RDWR, 0o600))
 
         assets, pending = self._state["asset_metadata"], self._state["pending"]
-        changed_assets = assets if self._rewrite else self._changed_assets
-        changed_pending = pending if self._rewrite else self._changed_pending
         with closing(self._connect()) as db:
             # EXTRA also flushes the folder, so a commit survives a power cut.
             db.execute("PRAGMA synchronous=EXTRA")
             # Closing the connection without a commit rolls back.
             db.execute("BEGIN IMMEDIATE")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # New, or deleted since we loaded it. Only the changes would
+                # look like a complete state in which most assets are unknown.
+                self._rewrite = True
+            changed_assets = assets if self._rewrite else self._changed_assets
+            changed_pending = pending if self._rewrite else self._changed_pending
             for statement in _DB_SCHEMA:
                 db.execute(statement)
             if self._rewrite:
@@ -513,6 +522,14 @@ class StateManager:
     def get_pending(self) -> Dict[str, Dict[str, Any]]:
         """Return a copy of {asset_id: {"reason", "path"}} to retry."""
         return copy.deepcopy(self._state["pending"])
+
+    def get_pending_entry(self, asset_id: str) -> Optional[Dict[str, Any]]:
+        """Return one asset's entry in the retry queue, if it has one.
+
+        For use per asset: copying the whole queue each time makes a run that
+        continues a large interrupted one take hours longer.
+        """
+        return self._state["pending"].get(asset_id)
 
     def set_pending(self, asset_id: str, reason: str,
                     path: Optional[str] = None) -> None:

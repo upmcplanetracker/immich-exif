@@ -33,7 +33,7 @@ class StagedJpegBackupTests(unittest.TestCase):
 
     def _write(self, params):
         with mock.patch.object(
-            self.writer, "_perform_write_passes", side_effect=_fake_passes
+            self.writer, "_perform_write", side_effect=_fake_passes
         ):
             self.assertTrue(
                 self.writer._write_jpeg_with_extension_override(

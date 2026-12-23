@@ -185,7 +185,7 @@ class RealExifToolTests(TempDirCase):
         writer = self.writer()
         path = write_sample(self.path("a.jpg"), "jpg")
         with self.assertLogs("src.exif_writer", level="WARNING") as logs:
-            writer._perform_write_passes(
+            writer._perform_write(
                 path, ["-EXIF:DateTimeOriginal=garbage", "-XMP:Rating=5"], {}, True)
         self.assertIn("Invalid date/time", "".join(logs.output))
 
@@ -252,6 +252,8 @@ class ClientTests(unittest.TestCase):
         client = ImmichApiClient("http://immich.invalid", ["key"], max_retries=0, **kwargs)
         self.addCleanup(client.close)
         client.session.request = mock.Mock(side_effect=list(responses))
+        client._visibilities = [None]  # as for Immich 3
+        client._check_album_filter = lambda: None
         return client
 
     def test_missing_items_is_an_error_not_an_empty_library(self):
