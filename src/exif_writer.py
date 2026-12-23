@@ -1117,7 +1117,8 @@ class ExifWriter:
             previous = self._without_current(metadata, previous)
         scalars = {
             'is_favorite': self._favorite_params(metadata, previous, is_video),
-            'location': self._location_params(metadata, previous, is_video, xmp_only),
+            'location': self._location_params(
+                file_path, metadata, previous, is_video, xmp_only),
             'date_time': self._datetime_params(metadata, previous, is_video, xmp_only),
         }
         tag_dict = self._build_tag_dict(metadata, previous, is_video, xmp_only)
@@ -1392,9 +1393,10 @@ class ExifWriter:
         return ['-XMP:Rating=5' if cur else '-XMP:Rating-=5']
 
     @staticmethod
-    def _location_params(metadata: Dict[str, Any], previous: Dict[str, Any],
-                         is_video: bool = False,
+    def _location_params(file_path: str, metadata: Dict[str, Any],
+                         previous: Dict[str, Any], is_video: bool = False,
                          xmp_only: bool = False) -> List[str]:
+        # Warnings name the file, not the coordinates: logs get shared.
         lat, lon = metadata.get('latitude'), metadata.get('longitude')
         p_lat, p_lon = previous.get('latitude'), previous.get('longitude')
         if lat == p_lat and lon == p_lon:
@@ -1404,12 +1406,12 @@ class ExifWriter:
             try:
                 lat_f, lon_f = float(lat), float(lon)
             except (TypeError, ValueError):
-                logger.warning("Invalid GPS values lat=%r lon=%r; skipping",
-                               lat, lon)
+                logger.warning("Invalid GPS values for %s; not writing them",
+                               file_path)
                 return []
             if not (-90 <= lat_f <= 90 and -180 <= lon_f <= 180):
-                logger.warning("GPS out of range lat=%r lon=%r; skipping",
-                               lat, lon)
+                logger.warning("GPS values out of range for %s; not writing them",
+                               file_path)
                 return []
             if is_video:
                 return [f'-QuickTime:GPSCoordinates={lat_f}, {lon_f}']
