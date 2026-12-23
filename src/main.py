@@ -80,7 +80,7 @@ _REMOVED_SETTINGS = {
         "stored checksums to the edited files, which makes phone apps think "
         "those photos were never backed up and upload them again."
     ),
-    "DB_PASSWORD": (
+    "DB_*": (
         "DB_* settings are no longer used: immich-exif no longer connects to "
         "Immich's database. You can remove DB_USERNAME, DB_PASSWORD, "
         "DB_HOSTNAME, DB_DATABASE_NAME and DB_PORT."
@@ -99,7 +99,7 @@ def removed_setting_warnings(environ: Mapping[str, str]) -> List[str]:
     if repair in {"1", "true", "yes", "on"}:
         warnings.append(_REMOVED_SETTINGS["CHECKSUM_REPAIR"])
     if environ.get("DB_PASSWORD"):
-        warnings.append(_REMOVED_SETTINGS["DB_PASSWORD"])
+        warnings.append(_REMOVED_SETTINGS["DB_*"])
     return warnings
 
 
@@ -335,10 +335,10 @@ def main() -> int:
                         break
                     except Exception as exc:
                         logger.error(
-                            "Account %d (key suffix ...%s): could not look up "
+                            "Account %d: could not look up "
                             "its Immich user (%s). The key needs the user.read "
                             "permission. Skipping this account this cycle.",
-                            account_number, api_key[-4:], exc,
+                            account_number, exc,
                         )
                         cycle_errors += 1
                         continue
@@ -367,12 +367,11 @@ def main() -> int:
                     )
 
                     logger.info(
-                        "Account %d/%d [%s] starting (state=%s, API key suffix=...%s)",
+                        "Account %d/%d [%s] starting (state=%s)",
                         account_number,
                         len(api_keys),
                         account_name,
                         state_path,
-                        api_key[-4:],
                     )
 
                     try:

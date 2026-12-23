@@ -175,8 +175,9 @@ class ApiKeyPool:
             if permanent:
                 self._dead.add(bad_key)
                 logger.warning(
-                    "API key ...%s marked dead (%d/%d keys remaining)",
-                    bad_key[-4:], len(self._keys) - len(self._dead), len(self._keys),
+                    "API key rejected by Immich, not using it again this cycle "
+                    "(%d/%d keys remaining)",
+                    len(self._keys) - len(self._dead), len(self._keys),
                 )
             self._idx += 1
 
