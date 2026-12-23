@@ -24,7 +24,7 @@ from .state_manager import (
     database_path,
     file_exists,
 )
-from .sync_engine import SyncEngine
+from .sync_engine import SETTLE_SECONDS, SyncEngine
 
 # Rotate the log file instead of letting it grow without bound.
 LOG_MAX_BYTES = 10 * 1024 * 1024
@@ -395,6 +395,7 @@ def main() -> int:
                         owner_id=owner_id,
                         full_scan_interval=config.full_scan_interval,
                         on_progress=health.progress,
+                        settle_seconds=SETTLE_SECONDS,
                     )
 
                     account_start = time.time()

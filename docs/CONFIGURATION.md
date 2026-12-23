@@ -35,7 +35,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 
 Immich stores metadata — album memberships, ratings, descriptions, GPS — in its database, not in the files themselves. When you add a photo to an album in Immich, the `.jpg` on disk is unchanged, so external tools (Lightroom, digiKam, PhotoPrism, plain `exiftool`) see none of it. This service bridges that gap: it reads from the Immich API and writes to the files via ExifTool.
 
-**The cost.** Writing tags into a file changes its bytes and therefore its SHA-1 checksum, and Immich depends on that checksum for phone backups and integrity checks. That cost can't be engineered away. See [The checksum problem](#checksums) before your first run.
+**The cost.** Writing tags into a file changes its bytes and therefore its SHA-1 checksum, and Immich depends on that checksum for phone backups and integrity checks. That cost can't be engineered away, but it is only paid for files that gain something: a photo whose date, location and description already match Immich is left untouched. See [The checksum problem](#checksums) before your first run.
 
 **To avoid that cost,** set `XMP_SIDECAR=1`. The same metadata goes to `.xmp` files next to the originals, which are never touched. See [XMP Sidecars](#xmp-sidecars).
 
@@ -69,7 +69,7 @@ Provides direct read/write access to the original media files on disk — both I
 | Incremental sync | Only touches changed assets; failed or missing-file assets are queued and retried individually |
 | Multi-user / multi-account | One API key per user, with isolated state per account |
 | Upload and External Library support | Zero config when container paths match `immich-server` |
-| Per-file diff | Only writes tags that actually changed |
+| Per-file diff | Only writes tags that changed and that the file doesn't already hold; a file with nothing to add is never touched |
 | Non-destructive keywords | Never removes keywords you added yourself |
 | Correct GPS handling | Absolute values plus explicit N/S/E/W reference tags; `QuickTime:GPSCoordinates` for videos |
 | Date conversion | ISO 8601 → EXIF dates in the photo's own time zone (local time + `OffsetTime*`; videos in UTC per the QuickTime spec); refuses garbage dates |
@@ -89,7 +89,7 @@ Provides direct read/write access to the original media files on disk — both I
 
 ## Requirements
 
-- A running Immich instance with one or more API keys from **User Settings → API Keys**. You likely only need `asset.read`, `album.read` and `user.read` permissions, plus `face.read` if you enable `ENCODE_FACES`. `user.read` is required: it identifies which Immich user owns the key, so each key only writes that user's own files (and the logs show the account's name). An account whose key lacks it is skipped with an error. Open an issue if you discover otherwise.
+- A running Immich instance (v1.135 or later) with one or more API keys from **User Settings → API Keys**. You likely only need `asset.read`, `album.read` and `user.read` permissions, plus `face.read` if you enable `ENCODE_FACES`. `user.read` is required: it identifies which Immich user owns the key, so each key only writes that user's own files (and the logs show the account's name). An account whose key lacks it is skipped with an error. Open an issue if you discover otherwise.
 - The Immich upload directory and any External Library directories bind-mounted into the container with read/write access.
 - Network access from the container to `immich-server` (API) — normally by sharing Immich's container network.
 - ExifTool ≥ 12.57. The provided Dockerfile installs the release pinned in `EXIFTOOL_VERSION` (see [ExifTool version](#exiftool-version)).
@@ -367,6 +367,8 @@ With the default `EXIF_KEEP_BACKUPS=1`, ExifTool saves a sibling `<original-name
 
 The backup is made once, before the first write, and never replaced by later writes. It starts as a hard link to the photo (a copy where the filesystem has no hard links), so the photo is never missing from its own path, even if the container is killed mid-write. It is the file exactly as Immich received it, so its bytes still match Immich's stored checksum. That is what lets you undo every write later (see [Stopping immich-exif](#stopping)). Backups take as much space as the photos themselves.
 
+When Immich moves a photo (its storage template does, for example after you correct a date), the backup moves with it. If a new photo gets the path of a deleted one, the deleted one's backup is renamed to `<file>_original.1` and the new photo gets its own. ExifTool can't compare GIFs and a few other formats this way; for those an existing backup is kept as is.
+
 Immich's **Untracked files** integrity check lists these backups, because they are files in the upload folder that Immich doesn't know about. Deleting those entries in Immich deletes the backups. Leave them alone unless you mean to remove the backups.
 
 After confirming things look right, remove backups with:
@@ -384,7 +386,7 @@ Keyword writes are surgical, not destructive:
 - Reads current keywords from the file via ExifTool `get_tags`
 - Removes only keywords that (a) are on disk _and_ (b) were recorded as written by us on the previous run (from `STATE_FILE`)
 - Adds any new albums as keywords
-- Keywords added manually in Lightroom, digiKam, etc. are **never** removed
+- Keywords added manually in Lightroom, digiKam, etc. are **never** removed, unless one has the same name as an album: taking the photo out of that album removes it
 
 Where album names go depends on what the format can hold:
 
@@ -402,12 +404,16 @@ Favorites are written as `XMP:Rating=5`. Unfavoriting removes the rating only if
 - **Missing files.** "File missing" is not counted as an error. The asset is rechecked on later runs with a local file check only (no API call), and fully processed as soon as the file appears or the asset changes in Immich.
 - **Incomplete or odd API data aborts the run instead of guessing:** an album that can't be read, a search page with an invalid `nextPage`, a search result without `ownerId`, or an asset response that is empty or for a different asset. Untitled albums are skipped (they have no name to write).
 - The sync engine does not prune cached assets from an incremental search, since that search is not a complete inventory.
+- **Files still being copied.** A file changed less than a minute ago is left for the next run, because writing to a half-copied file would lose the rest of it.
+- **Trash.** Photos in Immich's trash are not written, and keep their album names.
+- **Changes in Immich's API.** Each run first checks that Immich still filters searches by album. If it doesn't (servers before v1.135, or a future version that drops the filter) or no longer supports page numbers, the run stops with a message instead of tagging every photo with every album.
+- **Line breaks in file names.** ExifTool can't be given such a name safely, so those files are skipped with a warning.
 - **Files that can't take metadata** (damaged, mislabeled, read-only video formats) are skipped until the file itself changes, then written in full.
 - **Immich or storage failing mid-run.** After five failed assets in a row, a test request decides whether Immich is down; if so the run ends and the rest are queued. A state folder that can't be written stops the account before any photo is touched.
 - **ExifTool dying or hanging.** The file is queued for retry and ExifTool is restarted. It counts as hung after an hour without output.
 - **One instance per state folder.** A second container using the same `STATE_FILE` exits with an error (dry runs excepted).
 - **State.** One SQLite database per account; each save is one transaction. State that can't be *read* (permissions, I/O error) skips that account rather than starting empty and overwriting it. One that reads but isn't valid state is renamed to `….corrupt-<timestamp>` and logged at `ERROR`; single malformed entries are dropped and rechecked. When an older schema is reset, a copy is kept as `….json.v<N>.bak`.
-- **Interrupted writes.** A leftover `<file>_exiftool_tmp` older than 10 minutes (from a killed run) is removed so the retry can write. JPEG-in-HEIC files are staged under a fixed hidden name (`.<name>.immich-exif-staging.jpg`) that the retry replaces, and their `_original` backup is written atomically, so a crash never leaves a truncated backup.
+- **Interrupted writes.** A leftover `<file>_exiftool_tmp` older than 10 minutes (from a killed run) is removed so the retry can write. JPEG-in-HEIC files are staged under a fixed hidden name (`.<name>.immich-exif-staging.jpg`) that the retry replaces, and their `_original` backup is written atomically, so a crash never leaves a truncated backup. Everything for one file goes in a single ExifTool command, so a file is either fully updated or unchanged.
 - **Existing keywords and names are read before writing.** If that read fails, the asset is not written and is retried; adds use ExifTool's `-TAG-=value -TAG+=value` form, so a value is never stored twice.
 
 ## Safety — Container Hardening

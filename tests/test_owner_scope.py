@@ -195,6 +195,7 @@ class AlbumMapOwnerFilterTests(unittest.TestCase):
             "a1": [[_asset("mine-1", ME), _asset("theirs-1", PARTNER)]],
             "a2": [[_asset("mine-2", ME), _asset("theirs-2", PARTNER)]],
         }
+        self.client._check_album_filter = lambda: None
         self.client.get_all_albums = lambda: albums
         self.client.get_album_assets_paginated = lambda aid: iter(album_assets[aid])
 

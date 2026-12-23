@@ -352,7 +352,7 @@ class SidecarTests(EngineCase):
     def test_failed_write_leaves_no_half_made_sidecar(self):
         path = write_sample(self.path("a.jpg"), "jpg")
         writer = self.writer()
-        with mock.patch.object(writer, "_perform_write_passes", return_value=False):
+        with mock.patch.object(writer, "_perform_write", return_value=False):
             self.assertFalse(writer.write_metadata(path, META, {}))
         self.assertEqual(os.listdir(self.dir), ["a.jpg"])
 
