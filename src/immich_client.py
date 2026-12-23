@@ -6,7 +6,7 @@ import threading
 import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Dict, Generator, Iterable, List, Optional
+from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tuple
 
 import requests
 
@@ -51,10 +51,8 @@ def is_immich_not_found(response: Any) -> bool:
 
 
 def _search_items(response: Any, what: str) -> tuple:
-    """Return (items, nextPage) from a metadata-search response.
-
-    Raises ImmichResponseError if the server only offers a cursor (the search
-    introduced in Immich 3.2): asking for "page 2" would return page 1 forever.
+    """Return (items, page) from a metadata-search response; *page* is the
+    object that holds nextPage or nextCursor.
 
     Raises ImmichResponseError unless there really is a list of assets, each
     with an id: reading an unexpected shape as "no assets" would skip changes
@@ -73,11 +71,7 @@ def _search_items(response: Any, what: str) -> tuple:
     for asset in value:
         if not isinstance(asset, dict) or not asset.get('id'):
             raise ImmichResponseError(f"{what} entry without an id: {asset!r:.200}")
-    if holder.get('nextCursor') and not holder.get('nextPage'):
-        raise ImmichResponseError(
-            f"{what}: this Immich version no longer supports page numbers; "
-            "immich-exif needs an update")
-    return value, holder.get('nextPage')
+    return value, holder
 
 
 def _parse_retry_after(value: Optional[str]) -> Optional[float]:
@@ -114,6 +108,10 @@ def _parse_http_date(value: Optional[str]) -> Optional[datetime]:
     return when.astimezone(timezone.utc)
 
 
+# First Immich version with the structured search (filter and cursor). The
+# fields it replaces are to be removed in version 4.
+_FILTER_SEARCH_VERSION = (3, 2)
+
 # Upper bound on repeat scans in enumerate_all().
 _MAX_ENUMERATION_PASSES = 3
 
@@ -123,7 +121,7 @@ def enumerate_all(
 ) -> Dict[str, Dict[str, Any]]:
     """Return every asset *pages()* yields, keyed by asset ID.
 
-    Immich pages by offset. An asset deleted during the scan moves the rest up
+    Immich pages by offset (up to 3.4 its cursor is one too). An asset deleted during the scan moves the rest up
     by one, so the first asset of the next page is never returned. A result of
     more than one page is therefore read again until a pass adds nothing.
 
@@ -205,8 +203,8 @@ class ImmichApiClient:
         # Server clock from the Date header of the latest successful
         # response; used for the sync watermark (see SyncEngine.run_sync).
         self.last_server_time: Optional[datetime] = None
-        # Filled by _search_visibilities() on first use.
-        self._visibilities: Optional[List[Optional[str]]] = None
+        # Filled by _server_version() on first use.
+        self._version: Optional[Tuple[int, int]] = None
         self.session = requests.Session()
         self.session.headers.update({
             'Accept': 'application/json',
@@ -292,82 +290,130 @@ class ImmichApiClient:
                     f"(last status {last_status})")
 
     # ----- API methods -----
-    def _search_visibilities(self) -> List[Optional[str]]:
-        """Return the 'visibility' values to search with; None is the default.
-
-        Until version 3, Immich leaves archived assets out unless they are
-        asked for. Archiving a photo then looked like taking it out of all its
-        albums, and its album names were removed from the file.
-        """
-        if self._visibilities is None:
-            visibilities: List[Optional[str]] = [None]
+    def _server_version(self) -> Tuple[int, int]:
+        """Return Immich's (major, minor) version."""
+        if self._version is None:
             try:
                 version = self._make_request('GET', '/api/server/version')
-                release = (int(version['major']), int(version['minor']))
+                self._version = (int(version['major']), int(version['minor']))
             except (requests.exceptions.HTTPError, ImmichResponseError,
                     KeyError, TypeError, ValueError) as exc:
-                logger.warning("Could not read Immich's version (%s); assuming "
-                               "3 or later", exc)
-            else:
-                if (1, 133) <= release < (3, 0):
-                    visibilities.append('archive')
-            self._visibilities = visibilities
-        return self._visibilities
+                logger.warning("Could not read Immich's version (%s); using the "
+                               "search of Immich 3.0", exc)
+                self._version = (3, 0)
+        return self._version
+
+    def _search_payload(self, updated_after: Optional[str] = None,
+                        album_id: Optional[str] = None) -> Dict[str, Any]:
+        """Return the metadata-search criteria in the form this server knows."""
+        if self._server_version() < _FILTER_SEARCH_VERSION:
+            flat: Dict[str, Any] = {}
+            if updated_after is not None:
+                flat['updatedAfter'] = updated_after
+            if album_id is not None:
+                flat['albumIds'] = [album_id]
+            return flat
+        # Unlike the older search, this one returns trashed assets too.
+        conditions: Dict[str, Any] = {'trashedAt': {'eq': None}}
+        if updated_after is not None:
+            conditions['updatedAt'] = {'gte': updated_after}
+        if album_id is not None:
+            conditions['albumIds'] = {'any': [album_id]}
+        return {'filter': conditions}
 
     def _search_pages(
         self, criteria: Dict[str, Any], what: str,
     ) -> Generator[List[Dict[str, Any]], None, None]:
-        """Yield batches of assets from metadata search, page by page.
+        """Yield batches of assets matching _search_payload() criteria."""
+        # size is sent explicitly: _numbered_pages() relies on knowing it.
+        payload = {**criteria, 'size': self.DEFAULT_PAGE_SIZE}
+        if self._server_version() >= _FILTER_SEARCH_VERSION:
+            yield from self._cursor_pages(payload, what)
+            return
+        yield from self._numbered_pages(payload, what)
+        if (1, 133) <= self._server_version() < (3, 0):
+            # These leave archived assets out unless they are asked for.
+            # Archiving a photo then looked like taking it out of all its
+            # albums, and its album names were removed from the file.
+            yield from self._numbered_pages(
+                {**payload, 'visibility': 'archive'}, what)
+
+    def _cursor_pages(
+        self, payload: Dict[str, Any], what: str,
+    ) -> Generator[List[Dict[str, Any]], None, None]:
+        """Follow nextCursor to the end (Immich 3.2 and later)."""
+        seen: set[str] = set()
+        while True:
+            items, page = _search_items(
+                self._make_request('POST', '/api/search/metadata', json=payload), what)
+            if 'nextCursor' not in page:
+                # Taking this for the last page could hide most of a library.
+                raise ImmichResponseError(f"{what} response has no nextCursor")
+            if items:
+                logger.debug("Retrieved %d assets for %s", len(items), what)
+                yield items
+            cursor = page['nextCursor']
+            if not cursor:
+                return
+            if cursor in seen:
+                raise ImmichResponseError(f"{what} returned the same cursor twice")
+            seen.add(cursor)
+            payload = {**payload, 'cursor': cursor}
+
+    def _numbered_pages(
+        self, payload: Dict[str, Any], what: str,
+    ) -> Generator[List[Dict[str, Any]], None, None]:
+        """Follow nextPage to the end (before Immich 3.2).
 
         Current API returns assets as a list and nextPage at response root;
         older nested response shapes are also supported.
         """
-        for visibility in self._search_visibilities():
-            # size is sent explicitly: the short-page check below relies on it.
-            payload = {**criteria, 'size': self.DEFAULT_PAGE_SIZE}
-            if visibility is not None:
-                payload['visibility'] = visibility
-            page = 1
-            while True:
-                response = self._make_request(
-                    'POST', '/api/search/metadata', json={**payload, 'page': page})
-                items, next_page = _search_items(response, what)
-                if not items:
-                    break
-                logger.debug("Retrieved %d assets for %s page %s",
-                             len(items), what, page)
-                yield items
-                if next_page is not None and next_page != '':
-                    # Guessing the next page on a bad value could skip assets
-                    # silently; fail the sync so it is retried instead.
-                    try:
-                        next_number = int(next_page)
-                    except (TypeError, ValueError) as e:
-                        raise ImmichResponseError(
-                            f"Invalid {what} nextPage {next_page!r}") from e
-                    if next_number <= page:
-                        raise ImmichResponseError(
-                            f"Non-advancing {what} nextPage {next_number}")
-                    page = next_number
-                elif len(items) < self.DEFAULT_PAGE_SIZE:
-                    # Older API without nextPage: stop on a short page.
-                    break
-                else:
-                    page += 1
+        page = 1
+        while True:
+            items, holder = _search_items(self._make_request(
+                'POST', '/api/search/metadata', json={**payload, 'page': page}), what)
+            if not items:
+                return
+            next_page = holder.get('nextPage')
+            if holder.get('nextCursor') and not next_page:
+                # Asking for "page 2" would return page 1 forever.
+                raise ImmichResponseError(
+                    f"{what}: this Immich version no longer supports page "
+                    "numbers, and its version could not be read")
+            logger.debug("Retrieved %d assets for %s page %s", len(items), what, page)
+            yield items
+            if next_page is not None and next_page != '':
+                # Guessing the next page on a bad value could skip assets
+                # silently; fail the sync so it is retried instead.
+                try:
+                    next_number = int(next_page)
+                except (TypeError, ValueError) as e:
+                    raise ImmichResponseError(
+                        f"Invalid {what} nextPage {next_page!r}") from e
+                if next_number <= page:
+                    raise ImmichResponseError(
+                        f"Non-advancing {what} nextPage {next_number}")
+                page = next_number
+            elif len(items) < self.DEFAULT_PAGE_SIZE:
+                # Older API without nextPage: stop on a short page.
+                return
+            else:
+                page += 1
 
     def get_all_assets_paginated(
         self, updated_after: Optional[str] = None,
     ) -> Generator[List[Dict], None, None]:
         """Yield batches of the assets updated since *updated_after* (or all)."""
         return self._search_pages(
-            {'updatedAfter': updated_after or "1800-01-01T00:00:00.000Z"},
+            self._search_payload(
+                updated_after=updated_after or "1800-01-01T00:00:00.000Z"),
             'metadata-search')
 
     def _check_album_filter(self) -> None:
-        """Make sure the server still filters by 'albumIds'.
+        """Make sure the server really filters by album.
 
         Immich ignores search fields it doesn't know. Versions before 1.135
-        don't have this one, and 3.2 deprecated it. Without the filter every album would seem to hold the whole
+        have no album filter, and 4 drops the older form of it. Without it every album would seem to hold the whole
         library, and every photo would get every album's name.
 
         Raises:
@@ -377,7 +423,7 @@ class ImmichApiClient:
         try:
             response = self._make_request(
                 'POST', '/api/search/metadata',
-                json={'albumIds': [str(uuid.uuid4())], 'page': 1, 'size': 1})
+                json={**self._search_payload(album_id=str(uuid.uuid4())), 'size': 1})
         except requests.exceptions.HTTPError as exc:
             if is_immich_not_found(exc.response):
                 return  # Immich 3 refuses an unknown album
@@ -426,7 +472,8 @@ class ImmichApiClient:
 
         Immich v3 removed `assets` from AlbumResponseDto.
         """
-        return self._search_pages({'albumIds': [album_id]}, f'album {album_id} search')
+        return self._search_pages(
+            self._search_payload(album_id=album_id), f'album {album_id} search')
 
     def build_asset_album_map(
         self, owner_id: Optional[str] = None,

@@ -21,7 +21,7 @@ from .immich_client import (
     enumerate_all,
     is_immich_not_found,
 )
-from .state_manager import NOT_FOUND_KEY, UNWRITTEN_KEY, StateManager
+from .state_manager import FILE_KEY, NOT_FOUND_KEY, UNWRITTEN_KEY, StateManager
 
 
 logger = logging.getLogger(__name__)
@@ -806,16 +806,29 @@ class SyncEngine:
 
         changed = (self.state_manager.has_metadata_changed(asset_id, metadata)
                    or self._sidecar_is_gone(metadata))
-        if not changed and UNWRITTEN_KEY not in previous:
+        file_path = self._get_file_path(metadata["original_path"])
+        sidecar = getattr(self.exif_writer, "sidecar", False)
+
+        # Has something else replaced or edited the file since we wrote it?
+        known = written.get(FILE_KEY)
+        on_disk = _file_signature(file_path) if file_path and not sidecar else None
+        replaced = known is not None and on_disk is not None and on_disk != known
+        # Until Immich has read the new file too, its description, date and
+        # location may be older than what the file says now.
+        recheck = replaced and self._immich_has_read(asset, on_disk)
+
+        if not changed and not recheck and UNWRITTEN_KEY not in previous:
+            if known is None and on_disk is not None and not self.exif_writer.dry_run:
+                # Written before signatures were kept: start from here.
+                self.state_manager.set_file_signature(asset_id, on_disk)
             return ProcessResult.SKIPPED
 
-        file_path = self._get_file_path(metadata["original_path"])
         old_path = written.get("original_path")
         if file_path and old_path and old_path != metadata["original_path"]:
             old_file = self._get_file_path(old_path)
             if old_file:
                 self.exif_writer.follow_move(old_file, file_path)
-        if not changed and (
+        if not changed and not recheck and (
             not file_path or self._target_signature(file_path) == previous[UNWRITTEN_KEY]
         ):
             # Still the same file that could not take metadata before.
@@ -840,7 +853,6 @@ class SyncEngine:
             return ProcessResult.FILE_MISSING
 
         # A sidecar can describe any file, whatever its format.
-        sidecar = getattr(self.exif_writer, "sidecar", False)
         if not sidecar and self.exif_writer.is_read_only_video(file_path):
             logger.info("Metadata write skipped (read-only video): %s", file_path)
             self._record_unwritten(asset_id, metadata, file_path)
@@ -863,7 +875,11 @@ class SyncEngine:
         # Immich's stored checksum is deliberately left as it is: it must keep
         # matching the file as uploaded, or phone apps stop recognising the
         # photo as backed up and upload it again as a new asset.
-        write_ok = self.exif_writer.write_metadata(file_path, metadata, written)
+        if recheck:
+            logger.info("%s was replaced or edited since it was written; adding "
+                        "back what is missing", file_path)
+        write_ok = self.exif_writer.write_metadata(
+            file_path, metadata, written, recheck=recheck)
         if not write_ok:
             if getattr(self.exif_writer, "last_write_skipped_format", False):
                 self._record_unwritten(asset_id, metadata, file_path)
@@ -872,9 +888,29 @@ class SyncEngine:
             return ProcessResult.ERROR
 
         if not self.exif_writer.dry_run:
+            if not sidecar:
+                # Replaced, but not checked yet: keep the old one, so that it
+                # still counts as replaced once Immich has read the file.
+                metadata[FILE_KEY] = (
+                    known if replaced and not recheck else _file_signature(file_path))
             self.state_manager.set_asset_metadata(asset_id, metadata)
 
         return ProcessResult.OK
+
+    @staticmethod
+    def _immich_has_read(asset: Dict[str, Any], signature: List[int]) -> bool:
+        """True if Immich took its metadata from the file as it is now.
+
+        Immich stores the file's modification time whenever it reads the
+        metadata: in a library scan if that time changed, or on "Refresh
+        metadata".
+        """
+        read_at = _parse_iso(asset.get("fileModifiedAt"))
+        if read_at is None:
+            return False
+        if read_at.tzinfo is None:
+            read_at = read_at.replace(tzinfo=timezone.utc)
+        return abs(read_at.timestamp() - signature[1] / 1e9) < 1
 
     def _record_unwritten(
         self, asset_id: str, metadata: Dict[str, Any], file_path: str

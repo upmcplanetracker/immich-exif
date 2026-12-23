@@ -205,7 +205,7 @@ class FaceFetcherTests(unittest.TestCase):
 class ImmichClientBoundaryTests(unittest.TestCase):
     def setUp(self):
         self.client = ImmichApiClient("http://immich.invalid", ["key"], max_retries=0)
-        self.client._visibilities = [None]  # as for Immich 3
+        self.client._version = (3, 0)  # as for Immich 3
         self.client._check_album_filter = lambda: None
         self.addCleanup(self.client.close)
 
@@ -359,7 +359,7 @@ class _Writer:
     def is_mislabeled_webp(self, path):
         return False
 
-    def write_metadata(self, path, metadata, previous):
+    def write_metadata(self, path, metadata, previous, recheck=False):
         name = os.path.basename(path)
         if name in self.fail:
             return False
@@ -425,9 +425,9 @@ class SyncEngineBoundaryTests(unittest.TestCase):
         writer = _Writer()
         original = writer.write_metadata
 
-        def write_then_stop(*args):
+        def write_then_stop(*args, **kwargs):
             stop.set()
-            return original(*args)
+            return original(*args, **kwargs)
 
         writer.write_metadata = write_then_stop
         _, state = self._run(client, writer, stop_event=stop)

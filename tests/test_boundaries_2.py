@@ -252,7 +252,7 @@ class ClientTests(unittest.TestCase):
         client = ImmichApiClient("http://immich.invalid", ["key"], max_retries=0, **kwargs)
         self.addCleanup(client.close)
         client.session.request = mock.Mock(side_effect=list(responses))
-        client._visibilities = [None]  # as for Immich 3
+        client._version = (3, 0)  # as for Immich 3
         client._check_album_filter = lambda: None
         return client
 
@@ -420,7 +420,7 @@ class EngineTests(TempDirCase):
         client.build_asset_album_map = lambda owner_id=None: {}
         seen = []
         writer = _Writer()
-        writer.write_metadata = lambda path, new, old: seen.append(old["albums"]) or True
+        writer.write_metadata = lambda path, new, old, recheck: seen.append(old["albums"]) or True
         _, state, _ = self.run_sync(client, writer)
         self.assertEqual(seen, [["Trip"]], "needed to remove our old keyword")
         self.assertNotIn("_not_found", state.get_asset_metadata("a"))
@@ -482,7 +482,7 @@ class EngineTests(TempDirCase):
         with open(self.path("a.jpg"), "ab") as fh:
             fh.write(b"replaced")
         seen = []
-        writer.write_metadata = lambda path, new, old: seen.append((new, old)) or True
+        writer.write_metadata = lambda path, new, old, recheck: seen.append((new, old)) or True
         self.run_sync(client, writer)
         self.assertEqual(seen[0][0]["description"], "Dog")
         self.assertEqual(seen[0][1], {}, "nothing was ever written to it")
