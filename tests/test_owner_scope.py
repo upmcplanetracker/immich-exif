@@ -73,7 +73,7 @@ class _FakeWriter:
     def is_mislabeled_webp(self, path):
         return False
 
-    def write_metadata(self, path, metadata, previous):
+    def write_metadata(self, path, metadata, previous, recheck=False):
         self.written.append(os.path.basename(path))
         return True
 

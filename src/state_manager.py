@@ -81,7 +81,10 @@ _PENDING_REASONS = {"error", "file_missing", "not_reached", "faces"}
 # _not_found: Immich said the asset is gone; the rest is what we last wrote.
 # _unwritten: [size, mtime_ns] of a file that can't take metadata. The entry's
 #             metadata was NOT written; _written holds what was, if anything.
+# _file:      [size, mtime_ns] of the file after we last wrote or checked it, to
+#             notice when something else replaces it. Not used for sidecars.
 NOT_FOUND_KEY = "_not_found"
+FILE_KEY = "_file"
 UNWRITTEN_KEY = "_unwritten"
 WRITTEN_KEY = "_written"
 
@@ -564,6 +567,11 @@ class StateManager:
                    if k != NOT_FOUND_KEY}
         self.set_asset_metadata(asset_id, {
             **metadata, UNWRITTEN_KEY: signature, WRITTEN_KEY: written or None})
+
+    def set_file_signature(self, asset_id: str, signature: list) -> None:
+        """Record what the asset's file looks like now."""
+        self.set_asset_metadata(asset_id, {
+            **(self.get_asset_metadata(asset_id) or {}), FILE_KEY: signature})
 
     def mark_not_found(self, asset_id: str) -> None:
         """Remember that Immich no longer has the asset, keeping its history

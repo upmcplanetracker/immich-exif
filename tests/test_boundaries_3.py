@@ -9,6 +9,7 @@ import re
 import subprocess
 import time
 import unittest
+from datetime import datetime, timezone
 from unittest import mock
 
 from src.exif_writer import ExifWriter, _ensure_backup
@@ -199,41 +200,73 @@ class BackupCopyTests(TempDirCase):
 
 # ---------------------------------------------------------- Immich versions
 class FakeImmich:
-    """Answers ImmichApiClient's requests like a given Immich version."""
+    """Answers searches like the given Immich version, as strictly.
 
-    def __init__(self, version, ignore_albums=False, cursor_only=False):
+    Before 3.2 only flat fields exist, from 4 on only filter and cursor; what a
+    version doesn't know at the top level it ignores without an error.
+    """
+    FLAT = {"updatedAfter", "albumIds", "visibility", "page"}
+
+    def __init__(self, *version, ignore_albums=False):
         self.version = version
         self.ignore_albums = ignore_albums
-        self.cursor_only = cursor_only
-        self.requests = []
-        # id -> (visibility, album)
-        self.assets = {"t": ("timeline", "al"), "r": ("archive", "al"),
-                       "z": ("timeline", None)}
+        self.searches = []
+        # id -> (visibility, album, trashed)
+        self.assets = {"t": ("timeline", "al", False), "r": ("archive", "al", False),
+                       "z": ("timeline", None, False), "y": ("timeline", None, False),
+                       "x": ("timeline", "al", True)}
 
     def __call__(self, method, url, json=None, **_):
         path = re.sub(r"^https?://[^/]+", "", url)
-        self.requests.append((path, json))
         if path == "/api/server/version":
-            return self.reply({"major": self.version, "minor": 4, "patch": 0})
+            if not self.version:
+                return _Resp(404, b"no such page")
+            return self.reply({"major": self.version[0], "minor": self.version[1]})
         if path == "/api/albums":
             return self.reply([{"id": "al", "albumName": "Trip"}])
         assert path == "/api/search/metadata"
-        wanted = json.get("visibility")
-        if self.version < 3 and wanted is None:
-            wanted = "timeline"
-        albums = None if self.ignore_albums else json.get("albumIds")
-        if albums and albums != ["al"] and self.version >= 3:
+        self.searches.append(json)
+        version = self.version or (4, 0)
+        known = {"size"} | (self.FLAT if version < (4, 0) else set()) | (
+            {"filter", "cursor"} if version >= (3, 2) else set())
+        query = {k: v for k, v in json.items() if k in known}
+        structured = "filter" in query
+        if structured and self.FLAT & set(query):
+            return self.reply({"message": ["cannot be combined"]}, 400)
+        if structured:
+            conditions = query["filter"]
+            if set(conditions) - {"trashedAt", "updatedAt", "albumIds"}:
+                return self.reply({"message": ["Unrecognized key"]}, 400)
+            albums = conditions.get("albumIds", {}).get("any")
+            with_trash = conditions.get("trashedAt") != {"eq": None}
+            offset = int(query.get("cursor", "c0")[1:])
+        else:
+            albums, with_trash = query.get("albumIds"), False
+            offset = (query.get("page", 1) - 1) * query["size"]
+        wanted = query.get("visibility") or ("timeline" if version < (3, 0) else None)
+        if self.ignore_albums:
+            albums = None
+        if albums and albums != ["al"] and version >= (3, 0):
             return self.reply({"message": "Not found or no album.read access"}, 400)
-        items = [{"id": i, "ownerId": ME, "originalPath": "x" * 100}
-                 for i, (visibility, album) in self.assets.items()
-                 if wanted in (None, visibility) and (not albums or album in albums)]
-        return self.reply({"assets": {
-            "items": items, "nextPage": None,
-            "nextCursor": "abc" if self.cursor_only else None}})
+        found = [{"id": i, "ownerId": ME, "originalPath": "x" * 100}
+                 for i, (visibility, album, trashed) in self.assets.items()
+                 if wanted in (None, visibility) and (not albums or album in albums)
+                 and (with_trash or not trashed)]
+        end = offset + query["size"]
+        more = end < len(found)
+        page = {"items": found[offset:end], "nextPage": None}
+        if structured or version >= (4, 0):
+            page["nextCursor"] = f"c{end}" if more else None
+        elif more:
+            page["nextPage"] = str(end // query["size"] + 1)
+        return self.reply({"assets": page})
 
     @staticmethod
     def reply(body, status=200):
         return _Resp(status, json.dumps(body).encode())
+
+
+VERSIONS = ((2, 4), (3, 0), (3, 2), (4, 0))
 
 
 class ImmichVersionTests(unittest.TestCase):
@@ -241,39 +274,59 @@ class ImmichVersionTests(unittest.TestCase):
         client = ImmichApiClient("http://immich.invalid", ["key"], max_retries=0)
         self.addCleanup(client.close)
         client.session.request = server
+        client.DEFAULT_PAGE_SIZE = 2
         return client
 
-    def test_archiving_does_not_look_like_leaving_the_album(self):
-        for version in (2, 3):
+    def test_every_version_gives_the_same_library(self):
+        # Archived photos are in it, trashed ones are not, over several pages.
+        for version in VERSIONS:
             with self.subTest(version):
-                server = FakeImmich(version)
+                server = FakeImmich(*version)
                 client = self.client(server)
                 self.assertEqual(client.build_asset_album_map(owner_id=ME),
                                  {"t": ["Trip"], "r": ["Trip"]})
                 self.assertEqual(set(enumerate_all(client.get_all_assets_paginated)),
-                                 {"t", "r", "z"})
-                asked = {(body or {}).get("visibility") for _, body in server.requests}
-                self.assertEqual("archive" in asked, version < 3)
+                                 {"t", "r", "z", "y"})
+                self.assertEqual(all("filter" in q for q in server.searches),
+                                 version >= (3, 2))
 
-    def test_unreadable_version_does_not_stop_the_sync(self):
-        client = self.client(FakeImmich("new"))
-        with self.assertLogs("src.immich_client", level="WARNING"):
-            self.assertEqual(client._search_visibilities(), [None])
+    def test_incremental_search_sends_the_time(self):
+        when = "2026-01-01T00:00:00.000Z"
+        for version, expected in (
+            ((3, 0), {"updatedAfter": when, "size": 2, "page": 1}),
+            ((3, 2), {"filter": {"trashedAt": {"eq": None}, "updatedAt": {"gte": when}},
+                      "size": 2}),
+        ):
+            server = FakeImmich(*version)
+            next(self.client(server).get_all_assets_paginated(when))
+            self.assertEqual(server.searches, [expected])
+
+    def test_unreadable_version_fails_safely_on_a_new_server(self):
+        # The old search is used, which Immich 4 would answer with everything.
+        client = self.client(FakeImmich())
+        with self.assertLogs("src.immich_client", level="WARNING"), \
+                self.assertRaisesRegex(ImmichResponseError, "album filter"):
+            client.build_asset_album_map(owner_id=ME)
+        with self.assertRaisesRegex(ImmichResponseError, "page numbers"):
+            list(client.get_all_assets_paginated())
 
     def test_ignored_album_filter_aborts(self):
-        for version in (2, 3):
-            client = self.client(FakeImmich(version, ignore_albums=True))
+        for version in VERSIONS:
+            client = self.client(FakeImmich(*version, ignore_albums=True))
             with self.subTest(version), self.assertRaisesRegex(
                     ImmichResponseError, "album filter"):
                 client.build_asset_album_map(owner_id=ME)
 
-    def test_cursor_only_search_aborts_instead_of_looping(self):
-        client = self.client(FakeImmich(3, cursor_only=True))
-        with self.assertRaisesRegex(ImmichResponseError, "page numbers"):
-            list(client.get_all_assets_paginated())
+    def test_odd_cursor_aborts(self):
+        for page, message in (({}, "no nextCursor"), ({"nextCursor": "c"}, "twice")):
+            client = self.client(lambda *_, page=page, **__: FakeImmich.reply(
+                {"assets": {"items": [{"id": "a"}], **page}}))
+            client._version = (4, 0)
+            with self.assertRaisesRegex(ImmichResponseError, message):
+                list(client.get_all_assets_paginated())
 
     def test_listing_keeps_only_what_is_used(self):
-        found = enumerate_all(self.client(FakeImmich(3)).get_all_assets_paginated)
+        found = enumerate_all(self.client(FakeImmich(3, 0)).get_all_assets_paginated)
         self.assertEqual(found["t"], {"id": "t", "ownerId": ME})
 
 
@@ -315,7 +368,7 @@ class _AlbumClient(_Client):
         return self.albums
 
 
-class EngineTests(TempDirCase):
+class EngineCase(TempDirCase):
     def asset(self, asset_id, **extra):
         path = self.path(f"{asset_id}.jpg")
         write_sample(path, "jpg")
@@ -329,6 +382,8 @@ class EngineTests(TempDirCase):
             result = engine.run_sync()
         return result, StateManager(self.path("state.json"), dry_run=False)
 
+
+class EngineTests(EngineCase):
     def test_file_still_being_copied_is_left_for_later(self):
         # ExifTool would replace it with a tagged copy of the first half.
         client, writer = _Client([self.asset("a")]), _Writer()
@@ -406,6 +461,107 @@ class EngineTests(TempDirCase):
         self.run_sync(client, writer)  # nothing to write, but moved all the same
         self.assertEqual(read_bytes(moved + "_original"), original)
         self.assertFalse(os.path.exists(self.path("a.jpg_original")))
+
+
+@needs_exiftool
+class ReplacedFileTests(EngineCase):
+    """Something other than immich-exif wrote the file after we did."""
+    EXIF = {"description": "Old caption", "latitude": 40.5, "longitude": -79.9,
+            "dateTimeOriginal": "2025-02-18T15:22:20.000Z", "timeZone": "UTC-5"}
+
+    def setUp(self):
+        super().setUp()
+        self.photo = self.path("a.jpg")
+        self.client = _AlbumClient([self.asset("a", exifInfo=dict(self.EXIF))])
+        self.client.albums = {"a": ["Trip"]}
+        self.writer = ExifWriter(dry_run=False, keep_backups=False, encode_faces=False)
+        self.addCleanup(self.writer.close)
+        self.sync()
+
+    def sync(self):
+        return self.run_sync(self.client, self.writer)
+
+    def immich_reads_the_file(self):
+        self.client.assets["a"]["fileModifiedAt"] = datetime.fromtimestamp(
+            os.stat(self.photo).st_mtime, timezone.utc).isoformat(timespec="milliseconds")
+
+    def replace(self, *tags):
+        write_other_photo(self.photo)
+        exiftool("-q", "-overwrite_original", "-XMP:Label=x", *tags, self.photo)
+        os.utime(self.photo, (1.7e9, 1.7e9))
+
+    def test_missing_values_are_added_back_once_immich_has_read_it(self):
+        self.replace("-Keywords=Mine")
+        before = read_bytes(self.photo)
+        self.sync()
+        self.assertEqual(read_bytes(self.photo), before, "Immich hasn't read it yet")
+
+        self.immich_reads_the_file()
+        self.sync()
+        tags = read_tags(self.photo)
+        self.assertEqual(sorted(tags["Keywords"]), ["Mine", "Trip"])
+        self.assertEqual(float(tags["Rating"]), 5)
+        self.assertEqual(tags["Description"], "Old caption")
+        self.assertAlmostEqual(float(tags["GPSLatitude"]), 40.5, 4)
+        self.assertEqual(tags["DateTimeOriginal"], "2025:02:18 10:22:20")
+
+        # And that settles it.
+        self.immich_reads_the_file()
+        after = read_bytes(self.photo)
+        result, _ = self.sync()
+        self.assertEqual((result, read_bytes(self.photo)), ((0, 0), after))
+
+    def test_newer_caption_in_the_file_is_not_overwritten(self):
+        self.replace("-EXIF:ImageDescription=New", "-XMP:Description=New")
+        # An album change is written meanwhile, but not our old caption.
+        self.client.albums = {"a": ["Trip", "Best"]}
+        self.sync()
+        tags = read_tags(self.photo)
+        self.assertEqual(sorted(tags["Keywords"]), ["Best", "Trip"])
+        self.assertEqual(tags["Description"], "New")
+        self.assertNotIn("GPSLatitude", tags)
+
+        self.client.assets["a"]["exifInfo"]["description"] = "New"
+        self.immich_reads_the_file()
+        self.sync()
+        tags = read_tags(self.photo)
+        self.assertEqual(tags["Description"], "New")
+        self.assertIn("GPSLatitude", tags)
+
+    def test_rating_given_elsewhere_is_kept(self):
+        self.replace("-XMP:Rating=3")
+        self.immich_reads_the_file()
+        self.sync()
+        tags = read_tags(self.photo)
+        self.assertEqual((float(tags["Rating"]), tags["Keywords"]), (3, "Trip"))
+
+    def test_leaving_an_album_still_removes_its_name(self):
+        self.replace("-Keywords=Trip", "-Keywords=Mine")
+        self.immich_reads_the_file()
+        self.client.albums = {}
+        self.sync()
+        self.assertEqual(read_tags(self.photo)["Keywords"], "Mine")
+
+    def test_touched_file_is_checked_but_not_written(self):
+        os.utime(self.photo, (1.7e9, 1.7e9))
+        self.immich_reads_the_file()
+        before = read_bytes(self.photo)
+        self.assertEqual(self.sync()[0], (1, 0))
+        self.assertEqual(read_bytes(self.photo), before)
+        self.assertEqual(self.sync()[0], (0, 0))
+
+    def test_state_without_signatures_starts_from_the_file_as_it_is(self):
+        state = StateManager(self.path("state.json"), dry_run=False)
+        entry = dict(state.get_asset_metadata("a"))
+        del entry["_file"]
+        state.set_asset_metadata("a", entry)
+        state.save()
+        self.replace()
+        self.immich_reads_the_file()
+        before = read_bytes(self.photo)
+        _, state = self.sync()
+        self.assertEqual(read_bytes(self.photo), before)
+        self.assertEqual(state.get_asset_metadata("a")["_file"][1], int(1.7e18))
 
 
 if __name__ == "__main__":

@@ -561,7 +561,20 @@ class ExifWriter:
             logger.warning("ExifTool warning for %s: %s", file_path, ' | '.join(lines))
 
     def write_metadata(self, file_path: str, metadata: Dict[str, Any],
-                       previous_metadata: Optional[Dict[str, Any]] = None) -> bool:
+                       previous_metadata: Optional[Dict[str, Any]] = None,
+                       recheck: bool = False) -> bool:
+        """Bring the file up to date with *metadata*.
+
+        Args:
+            previous_metadata: What was last written. Only differences from it
+                are written, and only values in it are ever removed.
+            recheck: The file was replaced since, so also write unchanged
+                values that it no longer holds.
+
+        Returns:
+            True if the file is up to date. False if not; then
+            last_write_skipped_format tells whether retrying is pointless.
+        """
         self.last_write_skipped_format = False
         self.last_write_modified_file = False
 
@@ -604,7 +617,7 @@ class ExifWriter:
 
         try:
             params, tag_dict = self._build_changes(
-                file_path, metadata, previous, is_video_file)
+                file_path, metadata, previous, is_video_file, recheck)
         except KeywordReadError as e:
             if self._is_permanent_rejection(
                     file_path, self._extract_stderr(e.__cause__)):
@@ -1089,7 +1102,7 @@ class ExifWriter:
     # ----- parameter building -----
     def _build_changes(
         self, file_path: str, metadata: Dict[str, Any], previous: Dict[str, Any],
-        is_video: bool,
+        is_video: bool, recheck: bool = False,
     ) -> Tuple[List[str], Dict[str, Any]]:
         """Return what has to be written: arguments, and {tag: description}.
 
@@ -1097,7 +1110,11 @@ class ExifWriter:
             KeywordReadError: the file's current values could not be read.
         """
         xmp_only = self._is_xmp_only(file_path)
-        params = self._keyword_params(file_path, metadata, previous, is_video)
+        params = self._keyword_params(file_path, metadata, previous, is_video, recheck)
+        params += self._face_params(file_path, metadata, previous, is_video, recheck)
+        was_favorite = bool(previous.get('is_favorite'))
+        if recheck:
+            previous = self._without_current(metadata, previous)
         scalars = {
             'is_favorite': self._favorite_params(metadata, previous, is_video),
             'location': self._location_params(metadata, previous, is_video, xmp_only),
@@ -1106,13 +1123,26 @@ class ExifWriter:
         tag_dict = self._build_tag_dict(metadata, previous, is_video, xmp_only)
         if tag_dict or any(scalars.values()):
             present = self._already_in_file(file_path, metadata, is_video)
+            if recheck and was_favorite and 'rating' in present:
+                # Whoever replaced the file rated it differently; keep that,
+                # as unfavoriting does.
+                present.add('is_favorite')
             for field, field_params in scalars.items():
                 if field not in present:
                     params.extend(field_params)
             if 'description' in present:
                 tag_dict = {}
-        params.extend(self._face_params(file_path, metadata, previous, is_video))
         return params, tag_dict
+
+    @staticmethod
+    def _without_current(metadata: Dict[str, Any],
+                         previous: Dict[str, Any]) -> Dict[str, Any]:
+        """Return *previous* without the single values *metadata* has, so that
+        they count as changes. Values to remove stay in it."""
+        fields = [f for f in ('is_favorite', 'description', 'date_time') if metadata.get(f)]
+        if metadata.get('latitude') is not None and metadata.get('longitude') is not None:
+            fields += ['latitude', 'longitude']
+        return {k: v for k, v in previous.items() if k not in fields}
 
     @staticmethod
     def _is_xmp_only(file_path: str) -> bool:
@@ -1126,7 +1156,7 @@ class ExifWriter:
         Cameras record date and location themselves, so without this the first
         sync, and any repeat after lost state or a kill, rewrote every photo
         with what it already said. When in doubt a field is left out, which
-        only means it is written.
+        only means it is written. Also returns 'rating' if the file has any.
         """
         if not os.path.lexists(file_path):
             return set()  # a sidecar that is about to be created
@@ -1160,6 +1190,8 @@ class ExifWriter:
                 return math.nan  # equal to nothing
 
         present = set()
+        if number('Rating') > 0:
+            present.add('rating')
         if metadata.get('is_favorite') and number('Rating') == 5:
             present.add('is_favorite')
 
@@ -1216,7 +1248,8 @@ class ExifWriter:
         return ' '.join(str(val).splitlines()).strip()
 
     def _keyword_params(self, file_path: str, metadata: Dict[str, Any],
-                        previous: Dict[str, Any], is_video: bool) -> List[str]:
+                        previous: Dict[str, Any], is_video: bool,
+                        recheck: bool = False) -> List[str]:
         current = [
             cleaned for item in (metadata.get('albums') or [])
             if (cleaned := self._sanitize_arg_value(item))
@@ -1226,7 +1259,7 @@ class ExifWriter:
             if (cleaned := self._sanitize_arg_value(item))
         ]
 
-        if current == prev:
+        if current == prev and not (recheck and current):
             return []
 
         if is_video or self._lacks_iptc(file_path):
@@ -1487,6 +1520,7 @@ class ExifWriter:
         metadata: Dict[str, Any],
         previous: Dict[str, Any],
         is_video: bool,
+        recheck: bool = False,
     ) -> List[str]:
         """Build ExifTool params to write face names as XMP:PersonInImage.
 
@@ -1518,6 +1552,7 @@ class ExifWriter:
             previous:  Previous metadata dict (may lack ``'faces'``).
             is_video:  True when the target file is a video container
                        (PersonInImage is XMP, so the same tag is used).
+            recheck:   See write_metadata().
 
         Returns:
             A (possibly empty) list of ExifTool CLI argument strings.
@@ -1533,7 +1568,7 @@ class ExifWriter:
 
         current = face_names(cur_raw)
         prev = face_names(previous.get('faces'))
-        if current == prev:
+        if current == prev and not (recheck and current):
             return []
 
         params = self._list_tag_params(

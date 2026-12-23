@@ -70,6 +70,7 @@ Provides direct read/write access to the original media files on disk — both I
 | Multi-user / multi-account | One API key per user, with isolated state per account |
 | Upload and External Library support | Zero config when container paths match `immich-server` |
 | Per-file diff | Only writes tags that changed and that the file doesn't already hold; a file with nothing to add is never touched |
+| Survives edits elsewhere | Adds its tags back when another program replaced the file without them |
 | Non-destructive keywords | Never removes keywords you added yourself |
 | Correct GPS handling | Absolute values plus explicit N/S/E/W reference tags; `QuickTime:GPSCoordinates` for videos |
 | Date conversion | ISO 8601 → EXIF dates in the photo's own time zone (local time + `OffsetTime*`; videos in UTC per the QuickTime spec); refuses garbage dates |
@@ -406,7 +407,8 @@ Favorites are written as `XMP:Rating=5`. Unfavoriting removes the rating only if
 - The sync engine does not prune cached assets from an incremental search, since that search is not a complete inventory.
 - **Files still being copied.** A file changed less than a minute ago is left for the next run, because writing to a half-copied file would lose the rest of it.
 - **Trash.** Photos in Immich's trash are not written, and keep their album names.
-- **Changes in Immich's API.** Each run first checks that Immich still filters searches by album. If it doesn't (servers before v1.135, or a future version that drops the filter) or no longer supports page numbers, the run stops with a message instead of tagging every photo with every album.
+- **Immich's search API.** From Immich 3.2 on, the new `filter` search is used, because version 4 removes the old one; older servers get the old one. Each run first checks that Immich really filters searches by album. If it doesn't (servers before v1.135), the run stops with a message instead of tagging every photo with every album.
+- **Files replaced or edited by other programs.** If you export an edited photo over the original, the tags `immich-exif` wrote are added back where they are missing. That waits until Immich has read the new file, so newer captions, dates or locations in it are never overwritten. External Libraries: after the next library scan. Uploaded files: after **Refresh metadata** on the photo. The check runs when Immich reports the photo as changed, or in the next [full scan](#full-scan). A rating other than 5 is kept.
 - **Line breaks in file names.** ExifTool can't be given such a name safely, so those files are skipped with a warning.
 - **Files that can't take metadata** (damaged, mislabeled, read-only video formats) are skipped until the file itself changes, then written in full.
 - **Immich or storage failing mid-run.** After five failed assets in a row, a test request decides whether Immich is down; if so the run ends and the rest are queued. A state folder that can't be written stops the account before any photo is touched.
