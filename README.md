@@ -10,6 +10,43 @@ Writes metadata from your [Immich](https://immich.app) library (albums, favorite
 > [!CAUTION]
 > **By default, `immich-exif` edits your original files, which permanently changes the checksums Immich uses for phone backup and its integrity check. `XMP_SIDECAR=1` avoids this: it writes [`.xmp` sidecar files](docs/CONFIGURATION.md#xmp-sidecars) and never touches the originals.** Without it, before your first run, back up your library and Immich's database, turn off **Administration → Settings → Integrity checks → Checksum files**, and read [The checksum problem](docs/CONFIGURATION.md#checksums). If phones back up to the account you point this at, run it only on External Libraries.
 
+## Do you need this?
+
+Immich's Postgres database is always the source of truth. Immich also writes `.xmp` sidecars by itself, but only for the fields you edit, and never for albums, favorites or people. `immich-exif` copies from Immich outwards; it never writes to the database.
+
+**File** = inside the photo or video. **XMP** = in `<file>.xmp` next to it. **DB only** = nowhere but Immich's database. **?** = unknown or untested.
+
+| | `immich-exif` (default) | `immich-exif` with `XMP_SIDECAR=1` | No `immich-exif` (Immich alone) |
+|---|---|---|---|
+| **What gets saved where** | | | |
+| Albums | File | XMP | DB only |
+| Favorites (as 5 stars) | File | XMP ¹ | DB only |
+| People's names (`ENCODE_FACES=1`) | File | XMP | DB only |
+| Face boxes | DB only | DB only | DB only |
+| Descriptions, including AI ones | File | XMP | XMP, once edited ² |
+| GPS, capture date | File | XMP | XMP, once edited ² |
+| Immich tags, star ratings | XMP, by Immich ² | XMP, by Immich ² | XMP, once edited ² |
+| Smart search data, OCR text, place names | DB only | DB only | DB only |
+| MKV, AVI, BMP and other formats it can't edit | Skipped | XMP | XMP, once edited ² |
+| **Matching the database** | | | |
+| Kept in step with Immich | Every cycle, for the fields it writes (newly named people: weekly) | Same as default | Only the field you edit, when you edit it |
+| Covers what was in Immich before you started | Yes | Yes | No |
+| Can rebuild Immich without a database backup | No | No | No |
+| **Side effects** | | | |
+| Changes your originals and their checksums | **Yes** | No | No |
+| Immich's **Checksum files** check | Must be off | Works | Works |
+| Phones can re-upload photos as duplicates | [Yes, if stored checksums ever change](docs/CONFIGURATION.md#upload-loop) | No | No |
+| **Using the files elsewhere** | | | |
+| Metadata stays with a photo copied on its own | Yes | No, copy the `.xmp` too | No, copy the `.xmp` too |
+| digiKam, darktable | Yes | Yes | Yes, for what Immich wrote |
+| Lightroom | Yes | [Not with this file name](docs/CONFIGURATION.md#xmp-sidecars) | Not with this file name |
+| Apple Photos, Google Photos import | ? | ? | ? |
+
+¹ Replaces a lower star rating already in the `.xmp`, and Immich picks up the 5 stars when it next reads the sidecar.<br>
+² Immich does this itself in all three setups. It writes only the fields that were edited, by you or through its API. Checked in Immich's source for v2.7, v3.0, v3.1 and v3.2; other versions: ?
+
+**In short:** run it if you want albums, favorites or people's names readable outside Immich. Use `XMP_SIDECAR=1` unless the metadata has to be inside the files. If you don't need those fields, Immich alone is enough. Back up Immich's database either way.
+
 ## Quick start
 
 Image: `ghcr.io/upmcplanetracker/immich-exif:latest` (`linux/amd64`, `linux/arm64`).

@@ -334,7 +334,7 @@ done
 With `XMP_SIDECAR=1`, metadata is written to `<file>.xmp` (for example `IMG_1234.HEIC.xmp`) and the originals are never modified. Their checksums stay valid, so phone backup and Immich's **Checksum files** check keep working. Mounts must still be writable, because the sidecars go next to the originals.
 
 - **Same tags for every format:** `XMP:Subject` (albums), `Rating`, `Description`, `GPSLatitude`/`GPSLongitude`, `DateTimeOriginal` and, with `ENCODE_FACES=1`, `PersonInImage`. Formats that can't be written directly (MKV, AVI, BMP…) work too.
-- **Immich uses the same file.** It writes `<file>.xmp` itself when you edit a description, date, location or rating. `immich-exif` adds to an existing sidecar and keeps everything it didn't write. A sidecar made or edited by another program is backed up to `<file>.xmp_original` first, unless `EXIF_KEEP_BACKUPS=0`.
+- **Immich uses the same file.** It writes `<file>.xmp` itself when you edit a description, date, location, rating or tags. `immich-exif` adds to an existing sidecar and keeps everything it didn't write. A sidecar made or edited by another program is backed up to `<file>.xmp_original` first, unless `EXIF_KEEP_BACKUPS=0`.
 - **Immich reads it back** once it has discovered the sidecar (the **Sidecar Metadata** job, or a library scan). It sees the values it already has, except that a favorite also gets a 5-star rating. Until discovery, the **Untracked files** integrity check may list new sidecars.
 - **Your photo software must read sidecars.** digiKam and darktable use this file name. Lightroom expects `IMG_1234.xmp` and only for raw files.
 - **Deleting a photo** in Immich removes its sidecar only if Immich has discovered it.
