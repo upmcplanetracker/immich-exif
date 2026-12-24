@@ -85,6 +85,10 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 - [Troubleshooting](docs/CONFIGURATION.md#troubleshooting)
 - [Building the image](docs/CONFIGURATION.md#building-the-image) and [running locally](docs/CONFIGURATION.md#running-locally-without-docker)
 
+## License
+
+MIT for my own changes only. The original code from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) has no license and isn't covered. See [LICENSE](LICENSE). The image also contains [ExifTool](https://exiftool.org) by Phil Harvey, unmodified and under its own license (the same as Perl's: GPL or Artistic).
+
 ## Hobby project
 
 I'm a hobbyist. This isn't meant for sale, and I never intend to make money from this fork. No thanks needed: I'm not doing this for attention.
