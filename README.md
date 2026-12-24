@@ -77,6 +77,7 @@ Image: `ghcr.io/upmcplanetracker/immich-exif:latest` (`linux/amd64`, `linux/arm6
 
 Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
+- [Changes from original repo](docs/CONFIGURATION.md#changes-from-original-repo)
 - [All configuration variables](docs/CONFIGURATION.md#configuration--core-variables)
 - [Volume setup and file ownership](docs/CONFIGURATION.md#volume-setup)
 - [First run](docs/CONFIGURATION.md#first-run), [multi-user sync](docs/CONFIGURATION.md#multi-user-sync) and [face data](docs/CONFIGURATION.md#face-data)
