@@ -39,7 +39,8 @@ def is_immich_not_found(response: Any) -> bool:
 
     Immich answers 400 or 404 with a JSON object holding "message". A reverse
     proxy whose backend is restarting can also answer 404, with its own page;
-    that says nothing about the asset.
+    that says nothing about the asset. Neither does "Cannot GET /api/...",
+    Immich's answer to everything while it is in maintenance mode.
     """
     if response is None or response.status_code not in (400, 404):
         return False
@@ -47,7 +48,8 @@ def is_immich_not_found(response: Any) -> bool:
         body = response.json()
     except ValueError:
         return False
-    return isinstance(body, dict) and bool(body.get('message'))
+    message = body.get('message') if isinstance(body, dict) else None
+    return bool(message) and not str(message).startswith('Cannot ')
 
 
 def _search_items(response: Any, what: str) -> tuple:
@@ -109,8 +111,14 @@ def _parse_http_date(value: Optional[str]) -> Optional[datetime]:
 
 
 # First Immich version with the structured search (filter and cursor). The
-# fields it replaces are to be removed in version 4.
+# fields it replaces still work in version 4 and are to be removed in 5.
 _FILTER_SEARCH_VERSION = (3, 2)
+# Older ones work, but get a note in the log.
+_CURRENT_MAJOR_VERSION = 4
+
+# Server URL -> what was last logged about its version. Every sync cycle makes
+# new clients, which should not repeat it.
+_logged_versions: Dict[str, str] = {}
 
 # Upper bound on repeat scans in enumerate_all().
 _MAX_ENUMERATION_PASSES = 3
@@ -121,9 +129,10 @@ def enumerate_all(
 ) -> Dict[str, Dict[str, Any]]:
     """Return every asset *pages()* yields, keyed by asset ID.
 
-    Immich pages by offset (up to 3.4 its cursor is one too). An asset deleted during the scan moves the rest up
-    by one, so the first asset of the next page is never returned. A result of
-    more than one page is therefore read again until a pass adds nothing.
+    Immich pages by offset (up to 3.4 its cursor is one too). An asset deleted
+    during the scan moves the rest up by one, so the first asset of the next
+    page is never returned. A result of more than one page is therefore read
+    again until a pass adds nothing.
 
     Only 'id' and 'ownerId' are kept: whole assets take about 350 MB per
     100,000, enough to be killed for in a container with a memory limit.
@@ -205,7 +214,7 @@ class ImmichApiClient:
         # response; used for the sync watermark (see SyncEngine.run_sync).
         self.last_server_time: Optional[datetime] = None
         # Filled by _server_version() on first use.
-        self._version: Optional[Tuple[int, int]] = None
+        self._version: Optional[Tuple[int, ...]] = None
         self.session = requests.Session()
         self.session.headers.update({
             'Accept': 'application/json',
@@ -291,18 +300,52 @@ class ImmichApiClient:
                     f"(last status {last_status})")
 
     # ----- API methods -----
-    def _server_version(self) -> Tuple[int, int]:
-        """Return Immich's (major, minor) version."""
+    def _server_version(self) -> Tuple[int, ...]:
+        """Return Immich's version as (major, minor, patch).
+
+        If it can't be read, return one whose search works on this server.
+        """
         if self._version is None:
+            known = True
             try:
-                version = self._make_request('GET', '/api/server/version')
-                self._version = (int(version['major']), int(version['minor']))
+                answer = self._make_request('GET', '/api/server/version')
+                version = (int(answer['major']), int(answer['minor']),
+                           int(answer.get('patch') or 0))
+                name = '.'.join(map(str, version))
             except (requests.exceptions.HTTPError, ImmichResponseError,
                     KeyError, TypeError, ValueError) as exc:
-                logger.warning("Could not read Immich's version (%s); using the "
-                               "search of Immich 3.0", exc)
-                self._version = (3, 0)
+                known = False
+                version = self._probe_version()
+                name = f"of unknown version ({exc})"
+            self._version = version
+            self._log_version(name, known)
         return self._version
+
+    def _probe_version(self) -> Tuple[int, ...]:
+        """Tell the two searches apart by the answer to a small one: older
+        versions ignore the filter and don't know nextCursor."""
+        _, page = _search_items(
+            self._make_request('POST', '/api/search/metadata', json={
+                'filter': {'trashedAt': {'eq': None}}, 'size': 1}),
+            'version check')
+        # As 2.0, archived assets are asked for separately. Later versions
+        # return them a second time then, which does no harm.
+        return _FILTER_SEARCH_VERSION if 'nextCursor' in page else (2, 0)
+
+    def _log_version(self, name: str, known: bool) -> None:
+        """Log Immich's version and the API used with it, if that is news."""
+        if self._version >= _FILTER_SEARCH_VERSION:
+            api = "new API (3.2 and later: filter search)"
+        else:
+            api = "old API (before 3.2: page search)"
+        if _logged_versions.get(self.api_url) == f"{name} {api}":
+            return
+        _logged_versions[self.api_url] = f"{name} {api}"
+        logger.log(logging.INFO if known else logging.WARNING,
+                   "Immich %s: using the %s", name, api)
+        if known and self._version[0] < _CURRENT_MAJOR_VERSION:
+            logger.info("Note: Immich %s is older than version %d; consider "
+                        "updating it", name, _CURRENT_MAJOR_VERSION)
 
     def _search_payload(self, updated_after: Optional[str] = None,
                         album_id: Optional[str] = None) -> Dict[str, Any]:
@@ -373,14 +416,13 @@ class ImmichApiClient:
         while True:
             items, holder = _search_items(self._make_request(
                 'POST', '/api/search/metadata', json={**payload, 'page': page}), what)
+            if 'nextCursor' in holder:
+                # Immich 5 would ignore the old fields and send anything.
+                raise ImmichResponseError(
+                    f"{what}: Immich was updated during this run")
             if not items:
                 return
             next_page = holder.get('nextPage')
-            if holder.get('nextCursor') and not next_page:
-                # Asking for "page 2" would return page 1 forever.
-                raise ImmichResponseError(
-                    f"{what}: this Immich version no longer supports page "
-                    "numbers, and its version could not be read")
             logger.debug("Retrieved %d assets for %s page %s", len(items), what, page)
             yield items
             if next_page is not None and next_page != '':
@@ -414,8 +456,9 @@ class ImmichApiClient:
         """Make sure the server really filters by album.
 
         Immich ignores search fields it doesn't know. Versions before 1.135
-        have no album filter, and 4 drops the older form of it. Without it every album would seem to hold the whole
-        library, and every photo would get every album's name.
+        have no album filter, and 5 is to drop the older form of it. Without it
+        every album would seem to hold the whole library, and every photo would
+        get every album's name.
 
         Raises:
             ImmichResponseError: a search in an album that can't exist found

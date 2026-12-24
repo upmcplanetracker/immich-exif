@@ -5,6 +5,7 @@ Everything beyond the quick start. [Back to the README](../README.md).
 ## Table of Contents
 
 - [What & Why](#what--why)
+- [Changes from original repo](#changes-from-original-repo)
 - [Data Sources](#data-sources)
 - [Features](#features)
 - [Requirements](#requirements)
@@ -38,6 +39,29 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 **The cost.** Writing tags into a file changes its bytes and therefore its SHA-1 checksum, and Immich depends on that checksum for phone backups and integrity checks. That cost can't be engineered away, but it is only paid for files that gain something: a photo whose date, location and description already match Immich is left untouched. See [The checksum problem](#checksums) before your first run.
 
 **To avoid that cost,** set `XMP_SIDECAR=1`. The same metadata goes to `.xmp` files next to the originals, which are never touched. See [XMP Sidecars](#xmp-sidecars).
+
+## Changes from original repo
+
+Compared on **December 24, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The idea and the overall structure are the original's; most of the code has been rewritten.
+
+| | Original | This fork |
+|---|---|---|
+| Immich versions | Searches by page number and reads album members from the album itself, which Immich 3 removed, so album names are no longer found. On Immich 4 a search ends after its first page (250 assets) | Picks the API by Immich's version (1.135 and later) |
+| Users | One API key | One key per user, each with its own state; only that user's own files are written |
+| Settings | YAML file, some environment variables | Environment variables or `.env` only |
+| Library paths | One media folder | Upload library and External Libraries, optional path mappings |
+| Keywords | All existing keywords are replaced by the album names | Only its own keywords are added or removed |
+| GPS | Coordinates without N/S/E/W | With direction, so places in the south and west are right |
+| Dates | Written as Immich sends them | Converted to the photo's own time zone |
+| Faces | No | Optional names in `XMP:PersonInImage` |
+| `.xmp` sidecars instead of edited originals | No | Optional |
+| Dry run, backups | No | Yes |
+| State | JSON; after a failed search page or file, the assets are usually not tried again until they change | SQLite; retry queue and a weekly full scan |
+| Secrets | API key printed at startup | Kept out of the logs |
+| Container | Runs as root, ExifTool from Debian | Non-root, read-only root filesystem, health check, current ExifTool pinned by checksum |
+| Tests | None | Unit tests and tests in the finished image on every pull request |
+
+Both edit the original files by default, with the same [checksum problem](#checksums).
 
 ## Data Sources
 
@@ -407,7 +431,7 @@ Favorites are written as `XMP:Rating=5`. Unfavoriting removes the rating only if
 - The sync engine does not prune cached assets from an incremental search, since that search is not a complete inventory.
 - **Files still being copied.** A file changed less than a minute ago is left for the next run, because writing to a half-copied file would lose the rest of it.
 - **Trash.** Photos in Immich's trash are not written, and keep their album names.
-- **Immich's search API.** From Immich 3.2 on, the new `filter` search is used, because version 4 removes the old one; older servers get the old one. Each run first checks that Immich really filters searches by album. If it doesn't (servers before v1.135), the run stops with a message instead of tagging every photo with every album.
+- **Immich's search API.** Each run reads Immich's version. From 3.2 on, the new `filter` search is used, because Immich 5 is to drop the old one; older servers get the old one. The log names the version and the search in use (`Immich 4.0.1: using the new API …`), and suggests an update if Immich is older than version 4. If the version can't be read, a small test search tells which one the server knows. Each run first checks that Immich really filters searches by album. If it doesn't (servers before v1.135), the run stops with a message instead of tagging every photo with every album.
 - **Files replaced or edited by other programs.** If you export an edited photo over the original, the tags `immich-exif` wrote are added back where they are missing. That waits until Immich has read the new file, so newer captions, dates or locations in it are never overwritten. External Libraries: after the next library scan. Uploaded files: after **Refresh metadata** on the photo. The check runs when Immich reports the photo as changed, or in the next [full scan](#full-scan). A rating other than 5 is kept.
 - **Line breaks in file names.** ExifTool can't be given such a name safely, so those files are skipped with a warning.
 - **Files that can't take metadata** (damaged, mislabeled, read-only video formats) are skipped until the file itself changes, then written in full.

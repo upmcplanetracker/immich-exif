@@ -13,7 +13,12 @@ from datetime import datetime, timezone
 from unittest import mock
 
 from src.exif_writer import ExifWriter, _ensure_backup
-from src.immich_client import ImmichApiClient, ImmichResponseError, enumerate_all
+from src.immich_client import (
+    ImmichApiClient,
+    ImmichResponseError,
+    _logged_versions,
+    enumerate_all,
+)
 from src.state_manager import StateManager
 from src.sync_engine import SyncEngine
 from tests.fixtures import FORMATS, write_sample
@@ -202,13 +207,15 @@ class BackupCopyTests(TempDirCase):
 class FakeImmich:
     """Answers searches like the given Immich version, as strictly.
 
-    Before 3.2 only flat fields exist, from 4 on only filter and cursor; what a
+    Before 3.2 only flat fields exist, from 5 on only filter and cursor; what a
     version doesn't know at the top level it ignores without an error.
+    *hidden*: the version can't be read.
     """
     FLAT = {"updatedAfter", "albumIds", "visibility", "page"}
 
-    def __init__(self, *version, ignore_albums=False):
+    def __init__(self, *version, ignore_albums=False, hidden=False):
         self.version = version
+        self.hidden = hidden
         self.ignore_albums = ignore_albums
         self.searches = []
         # id -> (visibility, album, trashed)
@@ -219,15 +226,16 @@ class FakeImmich:
     def __call__(self, method, url, json=None, **_):
         path = re.sub(r"^https?://[^/]+", "", url)
         if path == "/api/server/version":
-            if not self.version:
+            if self.hidden:
                 return _Resp(404, b"no such page")
-            return self.reply({"major": self.version[0], "minor": self.version[1]})
+            return self.reply({"major": self.version[0], "minor": self.version[1],
+                               "patch": 1})
         if path == "/api/albums":
             return self.reply([{"id": "al", "albumName": "Trip"}])
         assert path == "/api/search/metadata"
         self.searches.append(json)
-        version = self.version or (4, 0)
-        known = {"size"} | (self.FLAT if version < (4, 0) else set()) | (
+        version = self.version
+        known = {"size"} | (self.FLAT if version < (5, 0) else set()) | (
             {"filter", "cursor"} if version >= (3, 2) else set())
         query = {k: v for k, v in json.items() if k in known}
         structured = "filter" in query
@@ -255,9 +263,9 @@ class FakeImmich:
         end = offset + query["size"]
         more = end < len(found)
         page = {"items": found[offset:end], "nextPage": None}
-        if structured or version >= (4, 0):
-            page["nextCursor"] = f"c{end}" if more else None
-        elif more:
+        if version >= (3, 2):
+            page["nextCursor"] = f"c{end}" if more and structured else None
+        if more and not structured and version < (5, 0):
             page["nextPage"] = str(end // query["size"] + 1)
         return self.reply({"assets": page})
 
@@ -266,10 +274,13 @@ class FakeImmich:
         return _Resp(status, json.dumps(body).encode())
 
 
-VERSIONS = ((2, 4), (3, 0), (3, 2), (4, 0))
+VERSIONS = ((2, 4), (3, 0), (3, 1), (3, 2), (4, 0), (5, 0))
 
 
 class ImmichVersionTests(unittest.TestCase):
+    def setUp(self):
+        _logged_versions.clear()
+
     def client(self, server):
         client = ImmichApiClient("http://immich.invalid", ["key"], max_retries=0)
         self.addCleanup(client.close)
@@ -301,14 +312,40 @@ class ImmichVersionTests(unittest.TestCase):
             next(self.client(server).get_all_assets_paginated(when))
             self.assertEqual(server.searches, [expected])
 
-    def test_unreadable_version_fails_safely_on_a_new_server(self):
-        # The old search is used, which Immich 4 would answer with everything.
-        client = self.client(FakeImmich())
-        with self.assertLogs("src.immich_client", level="WARNING"), \
-                self.assertRaisesRegex(ImmichResponseError, "album filter"):
-            client.build_asset_album_map(owner_id=ME)
-        with self.assertRaisesRegex(ImmichResponseError, "page numbers"):
-            list(client.get_all_assets_paginated())
+    def test_unreadable_version_is_found_out_by_a_search(self):
+        for version in VERSIONS:
+            _logged_versions.clear()
+            with self.subTest(version), \
+                    self.assertLogs("src.immich_client", level="WARNING") as logs:
+                server = FakeImmich(*version, hidden=True)
+                client = self.client(server)
+                self.assertEqual(client.build_asset_album_map(owner_id=ME),
+                                 {"t": ["Trip"], "r": ["Trip"]})
+                self.assertEqual(set(enumerate_all(client.get_all_assets_paginated)),
+                                 {"t", "r", "z", "y"})
+                self.assertIn("unknown version", logs.output[0])
+                self.assertEqual(all("filter" in q for q in server.searches),
+                                 version >= (3, 2))
+
+    def test_update_during_a_run_aborts(self):
+        server = FakeImmich(3, 1)
+        client = self.client(server)
+        pages = client.get_all_assets_paginated()
+        next(pages)
+        server.version = (5, 0)
+        with self.assertRaisesRegex(ImmichResponseError, "updated during"):
+            next(pages)
+
+    def test_version_and_api_are_logged_once(self):
+        for version, api, note in (((3, 1), "old API", True), ((3, 4), "new API", True),
+                                   ((4, 0), "new API", False)):
+            with self.subTest(version), \
+                    self.assertLogs("src.immich_client", level="INFO") as logs:
+                for _ in range(2):  # two sync cycles
+                    self.client(FakeImmich(*version))._server_version()
+            text = "\n".join(logs.output)
+            self.assertEqual(text.count(f"Immich {version[0]}.{version[1]}.1: using the {api}"), 1)
+            self.assertEqual(text.count("consider updating"), int(note))
 
     def test_ignored_album_filter_aborts(self):
         for version in VERSIONS:
