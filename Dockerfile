@@ -90,6 +90,8 @@ RUN pip install -r requirements.txt \
  && python -c "import exiftool, dotenv, requests"
 
 COPY src/ ./src/
+# MIT requires the notice to ship with every copy.
+COPY LICENSE ./
 
 RUN mkdir -p /app/logs /app/state \
  && chown app:app /app/logs /app/state
