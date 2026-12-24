@@ -46,7 +46,7 @@ Compared on **December 24, 2026** with [jmathai/immich-exif](https://github.com/
 
 | | Original | This fork |
 |---|---|---|
-| License | None, so the author keeps all rights | MIT, for the fork's own changes only |
+| License | None, so the author keeps all rights ([asked about it](https://github.com/jmathai/immich-exif/issues/24)) | MIT, for the fork's own changes only |
 | Immich versions | Searches by page number and reads album members from the album itself, which Immich 3 removed, so album names are no longer found. On Immich 4 a search ends after its first page (250 assets) | Picks the API by Immich's version (1.135 and later) |
 | Users | One API key | One key per user, each with its own state; only that user's own files are written |
 | Settings | YAML file, some environment variables | Environment variables or `.env` only |

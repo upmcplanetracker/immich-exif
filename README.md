@@ -87,7 +87,7 @@ Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 ## License
 
-MIT for my own changes only. The original code from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) has no license and isn't covered. See [LICENSE](LICENSE). The image also contains [ExifTool](https://exiftool.org) by Phil Harvey, unmodified and under its own license (the same as Perl's: GPL or Artistic).
+MIT for my own changes only. The original code from [jmathai/immich-exif](https://github.com/jmathai/immich-exif) has no license and isn't covered; I've [asked the author about adding one](https://github.com/jmathai/immich-exif/issues/24). See [LICENSE](LICENSE). The image also contains [ExifTool](https://exiftool.org) by Phil Harvey, unmodified and under its own license (the same as Perl's: GPL or Artistic).
 
 ## Hobby project
 

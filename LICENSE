@@ -1,7 +1,8 @@
 SCOPE: The MIT License below covers ONLY the changes and additions authored by
 upmcplanetracker. Code from the original project, https://github.com/jmathai/immich-exif,
 is NOT covered. That project has no license (checked 2026-12-24), so its author
-keeps all rights to that code.
+keeps all rights to that code. The question is open with him:
+https://github.com/jmathai/immich-exif/issues/24
 
 MIT License
 
