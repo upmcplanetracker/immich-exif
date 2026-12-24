@@ -294,6 +294,9 @@ class ClientTests(unittest.TestCase):
         gone = b'{"message": "Not found or no asset.read access"}'
         self.assertTrue(is_immich_not_found(_Resp(400, gone)))
         self.assertFalse(is_immich_not_found(_Resp(404, b"404 page not found")))
+        # Maintenance mode. Reading it as "deleted" would drop every photo.
+        self.assertFalse(is_immich_not_found(_Resp(
+            404, b'{"message": "Cannot GET /api/assets/a", "statusCode": 404}')))
         self.assertFalse(is_immich_not_found(_Resp(500, gone)))
 
     def test_stop_interrupts_a_retry_wait(self):
