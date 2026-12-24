@@ -42,7 +42,7 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 
 ## Changes from original repo
 
-Compared on **December 24, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.5**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
+Compared on **December 24, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.6**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
 
 | | Original | This fork |
 |---|---|---|
@@ -58,7 +58,7 @@ Compared on **December 24, 2026** with [jmathai/immich-exif](https://github.com/
 | `.xmp` sidecars instead of edited originals | No | Optional |
 | Dry run, backups | No | Yes |
 | State | JSON; after a failed search page or file, the assets are usually not tried again until they change | SQLite; retry queue and a weekly full scan |
-| Secrets | API key printed at startup | Kept out of the logs |
+| Secrets | API key printed at startup | Keys and URL passwords are kept out of the logs; the key isn't sent on when the Immich address redirects to another host |
 | Container | Runs as root, ExifTool from Debian | Non-root, read-only root filesystem, health check, current ExifTool pinned by checksum |
 | Tests | None | Unit tests and tests in the finished image on every pull request |
 
@@ -182,7 +182,7 @@ services:
       - ./logs:/app/logs:rw
     networks:
       - immich                   # reach immich-server
-    read_only: true              # optional hardening
+    read_only: true
     tmpfs:
       - /tmp
     security_opt:
@@ -265,7 +265,7 @@ All configuration is via environment variables or a `.env` file. Real environmen
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
-| `IMMICH_URL` | **Yes** | — | Immich base URL, e.g. `http://immich-server:2283`. Must start with `http://` or `https://`. A trailing `/api` is optional. |
+| `IMMICH_URL` | **Yes** | — | Immich base URL, e.g. `http://immich-server:2283`. Must start with `http://` or `https://`. A trailing `/api` is optional. If it redirects to another host, the sync stops and the log names the address to use, so the API key goes nowhere else. |
 | `IMMICH_API_KEYS` | **Yes †** | — | One Immich API key, or a comma-separated list (one per user account). Each key runs an independent sync cycle with its own state file and only touches files owned by that key's user. |
 | `IMMICH_API_KEY` | **Yes †** | — | Alias of `IMMICH_API_KEYS` — accepts one key or a comma-separated list, exactly the same way. |
 | `PATH_MAPPINGS` | No | — | Comma- or newline-separated `immich_prefix=local_prefix` pairs. Not needed if mount paths match `immich-server`. |
@@ -665,7 +665,7 @@ The container user cannot write to the file. Check, in order:
 
 ### "Read-only file system"
 
-You enabled `read_only: true` and something wrote outside the mounted folders. Mount that path, or remove `read_only: true`. `/app/logs` and `/app/state` must always be mounted writable.
+The examples set `read_only: true` (`ReadOnly=true` in the Quadlet), and something wrote outside the mounted folders. Mount that path, or remove the setting. `/app/logs` and `/app/state` must always be mounted writable.
 
 ### Cannot reach immich-server
 

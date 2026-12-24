@@ -73,6 +73,8 @@ services:
     networks:
       - immich
 
+    # Only the mounted folders and /tmp are writable.
+    read_only: true
     tmpfs:
       - /tmp
     security_opt:

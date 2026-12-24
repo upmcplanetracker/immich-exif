@@ -196,7 +196,7 @@ class FaceFetcherTests(unittest.TestCase):
              "imageWidth": 10, "imageHeight": 10},
         ]
         resp = _Resp(body=json.dumps(body).encode())
-        with mock.patch("src.face_fetcher.requests.get", return_value=resp):
+        with mock.patch("src.face_fetcher.ImmichSession.get", return_value=resp):
             faces = fetch_asset_faces("a1", "k", "http://immich")
         self.assertEqual(face_names(faces), ["Ann", "Bob"])
 
@@ -495,7 +495,7 @@ class StatePathTests(unittest.TestCase):
 
     def test_fatal_config_error_exits_non_zero(self):
         with mock.patch.dict(os.environ, {"IMMICH_URL": "", "IMMICH_API_KEYS": ""},
-                             clear=True), mock.patch("traceback.print_exc"), \
+                             clear=True), \
                 mock.patch("sys.stderr"):
             self.assertEqual(main_mod.main(), 1)
 

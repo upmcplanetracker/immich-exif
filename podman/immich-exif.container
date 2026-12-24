@@ -75,8 +75,8 @@ HealthStartPeriod=2m
 HealthRetries=2
 NoNewPrivileges=true
 DropCapability=ALL
-# Optional hardening: only the mounted folders and /tmp stay writable.
-# ReadOnly=true
+# Only the mounted folders and /tmp are writable.
+ReadOnly=true
 
 # Give an in-progress ExifTool write on a large video time to finish before
 # SIGKILL (Podman's default is 10 s). Same as StopTimeout=120 on Podman 5+;
