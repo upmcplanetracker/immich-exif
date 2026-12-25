@@ -3,7 +3,8 @@
 # Fetch face recognition data for an Immich asset via GET /api/faces.
 #
 # This module is intentionally dependency-light: it only uses the standard
-# library plus the ``requests`` package already required by immich-exif.
+# library, the ``requests`` package already required by immich-exif, and
+# http_safety.py, which keeps the API key from following a redirect.
 #
 # Returned face dicts are shaped to match what ExifWriter._face_params()
 # consumes (see exif_writer.py):
@@ -32,6 +33,8 @@ import logging
 from typing import Any, Dict, List, Optional
 
 import requests
+
+from .http_safety import ImmichSession
 
 logger = logging.getLogger(__name__)
 
@@ -152,12 +155,13 @@ def fetch_asset_faces(
     }
 
     try:
-        response = requests.get(
-            url,
-            params={'id': asset_id},
-            headers=headers,
-            timeout=timeout,
-        )
+        with ImmichSession() as session:
+            response = session.get(
+                url,
+                params={'id': asset_id},
+                headers=headers,
+                timeout=timeout,
+            )
         response.raise_for_status()
         raw_faces: List[Dict[str, Any]] = response.json()
     except requests.RequestException as exc:

@@ -75,7 +75,7 @@ Image: `ghcr.io/upmcplanetracker/immich-exif:latest` (`linux/amd64`, `linux/arm6
 
 ## Documentation
 
-Everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
+Breaking changes are in **[CHANGELOG.md](CHANGELOG.md)**, everything else is in **[docs/CONFIGURATION.md](docs/CONFIGURATION.md)**:
 
 - [Changes from original repo](docs/CONFIGURATION.md#changes-from-original-repo)
 - [All configuration variables](docs/CONFIGURATION.md#configuration--core-variables)

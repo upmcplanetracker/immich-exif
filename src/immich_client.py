@@ -10,6 +10,7 @@ from typing import Any, Callable, Dict, Generator, Iterable, List, Optional, Tup
 
 import requests
 
+from .http_safety import ImmichSession, RedirectRefused
 
 logger = logging.getLogger(__name__)
 
@@ -215,7 +216,7 @@ class ImmichApiClient:
         self.last_server_time: Optional[datetime] = None
         # Filled by _server_version() on first use.
         self._version: Optional[Tuple[int, ...]] = None
-        self.session = requests.Session()
+        self.session = ImmichSession()
         self.session.headers.update({
             'Accept': 'application/json',
             # Content-Type is intentionally omitted here. Setting it as a
@@ -250,6 +251,9 @@ class ImmichApiClient:
                     raise SyncInterrupted(f"Stop requested before {method} {endpoint}")
                 try:
                     r = self.session.request(method, url, **kwargs)
+                except RedirectRefused as e:
+                    # The same on every retry and with every key.
+                    raise ImmichServerError(f"{method} {endpoint}: {e}") from e
                 except requests.exceptions.RequestException as e:
                     if attempt == self.max_retries:
                         raise ImmichServerError(

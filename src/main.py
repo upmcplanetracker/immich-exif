@@ -17,6 +17,7 @@ from .config import Config
 from .exif_writer import ExifWriter
 from .health import Health, health_file
 from .heartbeat import Heartbeat, format_time
+from .http_safety import RedactingFormatter, redact
 from .immich_client import ImmichApiClient, SyncInterrupted
 from .state_manager import (
     StateLoadError,
@@ -40,7 +41,7 @@ def setup_logging(config: Config) -> logging.Logger:
 
     fmt = '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
     level = getattr(logging, config.log_level.upper())
-    formatter = logging.Formatter(fmt)
+    formatter = RedactingFormatter(fmt, config.immich_api_keys)
 
     console = logging.StreamHandler()
     console.setLevel(level)
@@ -478,8 +479,9 @@ def main() -> int:
             logger.error("Fatal error: %s", exc)
             logger.error(traceback.format_exc())
         else:
-            print(f"Fatal error during startup: {exc}", file=sys.stderr)
-            traceback.print_exc()
+            # No logger yet, and the message can quote IMMICH_URL.
+            print(redact(f"Fatal error during startup: {exc}\n{traceback.format_exc()}"),
+                  file=sys.stderr)
     finally:
         if heartbeat is not None:
             heartbeat.stop()
