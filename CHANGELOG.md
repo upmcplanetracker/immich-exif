@@ -2,6 +2,15 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-exif/releases).
 
+## v1.2.7
+
+No breaking changes, but the first run rechecks every JPEG XL file and writes to those that older versions missed.
+
+**Fixed**
+
+- **JPEG XL files with compressed metadata were recorded as written, but nothing was.** That is what `cjxl` and many programs make. ExifTool needs a Perl module for them, which the image now has. Outside the image, the log says which package to install.
+- For a JPEG XL made from a JPEG, the second write mistook the `_original` backup for one of another photo. It was renamed to `_original.1`, and a new backup made from the already edited photo. The true original is the one ending in `.1`.
+
 ## v1.2.6
 
 **Breaking**
