@@ -47,7 +47,8 @@ _META_KEYS = ("last_sync_time", "last_full_scan", "owner_id", "tag_rules", "stat
 
 # Which set of "where does this tag go" rules wrote the files. Raised when the
 # rules change so that load() can requeue what the old ones silently dropped.
-_TAG_RULES = 2
+# 3: compressed metadata in JPEG XL files is written too.
+_TAG_RULES = 3
 
 _DEFAULT_STATE: Dict[str, Any] = {
     "version": _STATE_VERSION,
@@ -330,9 +331,12 @@ class StateManager:
                 self.set_pending(asset_id, "not_reached")
 
         self._load_stats(loaded.get("stats"))
-        if loaded.get("tag_rules") != _TAG_RULES:
+        rules = loaded.get("tag_rules")
+        if rules != _TAG_RULES:
             self._rewrite = True
-            self._requeue_dropped_tags()
+            if rules != 2:
+                self._requeue_dropped_tags()
+            self._requeue_jpeg_xl()
 
         logger.info("Loaded state: %d assets, %d pending retry",
                     len(self._state["asset_metadata"]),
@@ -380,6 +384,33 @@ class StateManager:
                 "Rechecking %d assets once: older versions could not write album "
                 "names to HEIC, AVIF, WebP, GIF, JXL and CR3 files, or favorites "
                 "to videos, but recorded them as written", queued)
+
+    def _requeue_jpeg_xl(self) -> None:
+        """Recheck JPEG XL files once.
+
+        Up to v1.2.6 the image couldn't write to one with compressed metadata,
+        as most have, but recorded it as written. Which ones these were isn't
+        known, so all count as not written. What a file already holds is found
+        there and not written again.
+        """
+        queued = 0
+        for asset_id, entry in list(self._state["asset_metadata"].items()):
+            path = str(entry.get("original_path"))
+            if (not path.lower().endswith(".jxl") or NOT_FOUND_KEY in entry
+                    or UNWRITTEN_KEY in entry):
+                continue
+            kept = {k: v for k, v in entry.items() if k != FILE_KEY}
+            self.set_asset_metadata(asset_id, {
+                **kept, UNWRITTEN_KEY: None,
+                WRITTEN_KEY: {"original_path": entry.get("original_path")}})
+            queued += 1
+            if asset_id not in self._state["pending"]:
+                self.set_pending(asset_id, "not_reached")
+        if queued:
+            logger.warning(
+                "Rechecking %d JPEG XL files once: v1.2.6 and older could not write "
+                "to those with compressed metadata, but recorded them as written",
+                queued)
 
     def _load_stats(self, stats: Any) -> None:
         """Copy numeric stats, ignoring anything that isn't a number."""

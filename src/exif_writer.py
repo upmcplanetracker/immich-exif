@@ -40,6 +40,7 @@
 #     MWG RegionInfo is never written or cleared — a half-cleared RegionInfo
 #     crashes Immich's AssetExtractMetadata job (hasTaggedFaces).
 import errno
+import hashlib
 import logging
 import math
 import os
@@ -315,6 +316,48 @@ def _is_readable(path: str) -> bool:
     return True
 
 
+def _jxl_picture_hash(path: str) -> Optional[str]:
+    """Hash of the picture in a JPEG XL file, or None if it isn't readable as one.
+
+    ExifTool's ImageDataHash also covers the data for restoring the JPEG a file
+    was made from, which the first metadata write has to drop. Afterwards the
+    photo and its own backup no longer matched.
+    """
+    digest, found = hashlib.sha256(), False
+    try:
+        with open(path, 'rb') as handle:
+            if handle.read(2) == b'\xff\x0a':  # a bare codestream, no container
+                handle.seek(0)
+                while chunk := handle.read(1024 * 1024):
+                    digest.update(chunk)
+                return digest.hexdigest()
+            end, position = os.fstat(handle.fileno()).st_size, 0
+            while position + 8 <= end:
+                handle.seek(position)
+                header = handle.read(16)
+                size, kind, start = int.from_bytes(header[:4], 'big'), header[4:8], 8
+                if size == 1:
+                    size, start = int.from_bytes(header[8:16], 'big'), 16
+                elif size == 0:  # up to the end of the file
+                    size = end - position
+                if size < start:
+                    return None
+                if kind in (b'jxlc', b'jxlp'):
+                    found = True
+                    # Each jxlp starts with its number.
+                    start += 4 if kind == b'jxlp' else 0
+                    handle.seek(position + start)
+                    left = size - start
+                    while left > 0 and (chunk := handle.read(min(left, 1024 * 1024))):
+                        digest.update(chunk)
+                        left -= len(chunk)
+                position += size
+    except OSError as e:
+        logger.debug("Could not read %s: %s", path, e)
+        return None
+    return digest.hexdigest() if found else None
+
+
 def recover_interrupted_write(file_path: str) -> bool:
     """Put back a photo that a killed ExifTool left without its own name.
 
@@ -548,6 +591,19 @@ class ExifWriter:
         lower = result.lower()
         return '0 image files updated' in lower and 'unchanged' in lower
 
+    def _needs_brotli(self, file_path: str) -> bool:
+        """True if ExifTool left *file_path*'s compressed metadata alone for
+        lack of a Perl module.
+
+        It reports such a file as unchanged, which would otherwise count as
+        "the values are already there". Its reason is one warning of several,
+        and a write shows only the first, so the file is read to find out.
+        """
+        if not file_path.lower().endswith('.jxl'):
+            return False
+        warnings = self._get_et().execute('-s3', '-a', '-ExifTool:Warning', file_path)
+        return 'brotli' in str(warnings).lower()
+
     @staticmethod
     def _log_write_warnings(file_path: str, stderr_text: Any) -> None:
         """Log warnings from a command that succeeded.
@@ -779,7 +835,9 @@ class ExifWriter:
                 return
         except FileNotFoundError:
             return
-        photo, backup = self._image_hash(file_path), self._image_hash(backup_path)
+        picture_hash = (_jxl_picture_hash if file_path.lower().endswith('.jxl')
+                        else self._image_hash)
+        photo, backup = picture_hash(file_path), picture_hash(backup_path)
         if photo and backup and photo != backup:
             logger.warning(
                 "%s is a backup of a different photo that had this name; kept it "
@@ -1005,6 +1063,13 @@ class ExifWriter:
         stderr_val = getattr(self._get_et(), '_last_stderr', None)
         self._log_write_warnings(file_path, stderr_val)
         if self._is_unchanged_without_error(result, stderr_val):
+            if self._needs_brotli(file_path):
+                logger.error(
+                    "Could not write to %s: its metadata is compressed, and "
+                    "ExifTool needs the Perl module IO::Compress::Brotli for that "
+                    "(Debian and Ubuntu: libio-compress-brotli-perl; the container "
+                    "image has it)", file_path)
+                return False
             # The values were already in the file (e.g. clearing a tag that
             # is absent, or a retry after an interrupted run).
             logger.debug("ExifTool left %s unchanged (values already present)",

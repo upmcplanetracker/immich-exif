@@ -42,7 +42,7 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 
 ## Changes from original repo
 
-Compared on **December 24, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.6**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
+Compared on **December 25, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.7**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
 
 | | Original | This fork |
 |---|---|---|
@@ -51,6 +51,7 @@ Compared on **December 24, 2026** with [jmathai/immich-exif](https://github.com/
 | Users | One API key | One key per user, each with its own state; only that user's own files are written |
 | Settings | YAML file, some environment variables | Environment variables or `.env` only |
 | Library paths | One media folder | Upload library and External Libraries, optional path mappings |
+| JPEG XL | Album names are lost: they go to a tag the format can't hold | Written, also when the file's metadata is compressed |
 | Keywords | All existing keywords are replaced by the album names | Only its own keywords are added or removed |
 | GPS | Coordinates without N/S/E/W | With direction, so places in the south and west are right |
 | Dates | Written as Immich sends them | Converted to the photo's own time zone |
@@ -423,6 +424,8 @@ Where album names go depends on what the format can hold:
 
 Favorites are written as `XMP:Rating=5`. Unfavoriting removes the rating only if it is still 5.
 
+**JPEG XL made from a JPEG.** Such a file can normally be turned back into exactly the same JPEG, byte for byte. Writing metadata to it ends that: ExifTool drops the data for it and logs `Deleting 'jbrd' box`. The picture itself doesn't change. The backup (`EXIF_KEEP_BACKUPS=1`, the default) can still be turned back. If that matters to you, use [`XMP_SIDECAR=1`](#xmp-sidecars), which never touches the photos.
+
 ## Safety — State & Error Handling
 
 - **Retry queue.** An asset that fails (ExifTool error, API error), whose file is missing, or that wasn't reached before a stop is recorded in its account's state file and retried on the next run. Successful work is kept; only the unfinished assets are redone.
@@ -645,6 +648,10 @@ exiftool -diff photo.jpg photo.jpg_original
 ### "Rechecking N assets once" after an update
 
 v1.2.0 and earlier recorded some values as written that ExifTool had dropped: album names in HEIC, AVIF, WebP, GIF, JPEG XL and CR3 files, and favorites on videos. The first run after updating writes them, so expect those files to change. GPS on videos, and GPS and dates on GIFs, are filled in by the same [full scan](#full-scan). Videos that already hold the same location, as most phone videos do, are not rewritten for it.
+
+### "Rechecking N JPEG XL files once" after an update
+
+v1.2.6 and earlier could not write to JPEG XL files whose metadata is compressed, as most are, but recorded them as written. The first run after updating to v1.2.7 writes them. Files that already hold the right values aren't touched.
 
 ### Assets log "File missing"
 

@@ -55,6 +55,31 @@ _DATA = {
         "AAAAAAEAAQQBAoMEAAAANm1kYXQSAAoJGBV//aICGg0IMh8Ux4eGZQIIIJ5QAAAAwhFo"
         "1pT3usJED9+sMbDTuzuA"
     ),
+    # Made from a JPEG by cjxl, which compresses the metadata and keeps what it
+    # takes to restore that JPEG. Has an artist and a label.
+    "jxl": (
+        "AAAADEpYTCANCocKAAAAFGZ0eXBqeGwgAAAAAGp4bCAAAAARanhscAAAAAD/Ck9AJAAAAedq"
+        "YnJkwDDcNoAgCELLgAAQGoD7FUKNAiFXlQAAgJCjsgVDcf5PEBkjlHFOKWg/QoYwSx1kmIHS"
+        "HWqwPmQ4+ZgBhxxUWOSgYQe2jxr690eWOey4Aw1F978Y44xJLtnkk1FOeWaaa7b5ZpxzFnpo"
+        "oos2+mikk5Z6aqqrtvpqrLMWe2yyyzb7bLTTlntuuuu2+2688xZ8cMILN/xwxBOPXPLJKa/c"
+        "8ssxzzx00UcnvXTTT0c99dhln5322m2/Hffcgxd+eOKLN/545JOPXvrpqa/e+uuxzx788MUf"
+        "n/zyzT8f/fThj1/++emv3/778c//X8FUVQkAgJCjsgVDcf5fEAmljLJOKRLjASGbUYMMk+pA"
+        "Q/Vgw7mHHDOgIB805KDDDmwsssxRv9uHHTe0oj/yzOCTDO9/McYZl2zyySinTHPNNt+Mc85C"
+        "D0100UYfjXTSUk9NddVWX4111mKPTXbZZp+Ndtpyz0133XbfjXfegQs+OOGFG3444olHLvnk"
+        "lFdu+eWYZx666KOTXrrpp6Oeeuyyz0577bbfjnvuwQs/PPHFG3888slHL/301Fdv/fXYZx++"
+        "+OOTX77556Offvzyz09//fbfj3/+/wI/AFBZAAALCIDgABBKRklGAAEBAAABAAEAAAMAAABS"
+        "YnJvYkV4aWYbYwAABP7z9v7ZbbpGKCZUWbEpoiqpdHIIB6F/Cy7UDlhigeUpm4TAXxhlLdrN"
+        "iCvjttpTJdiqBDLqGLS/Y2mrd+Q1/rsAAAABBGJyb2J4bWwgG90KAGRpbf1KGrr07rhkETk+"
+        "VyxGLHfA/g+/0tra/jBvS6PfIiqyCKJUMswydz081Dwo6LadPZQUtT3qJWZXAD3r4P/1Q1hN"
+        "HRwqdb5+jGbLVSk+z7pxozeJNxNjip5LbGrS3fFdh/1hKqiDUe7MQlPgEJbl68ZBAnZMM09X"
+        "897hsAVBYlUDXWKfp3OzkyvADOfp3Imu3v1ExYucKDKyYi7P/XVEmf0lJYFAttR5GGPfi4NI"
+        "wMK0O8Jjf2Gt5V27REdHTmB5Dl0CYNPd0ayNxrOtW1/tZzaXZgRsTlt0SdVOrtAVUgjt8eY7"
+        "AwAoMsfZdrafOvhAzwUAAAD4anhscIAAAAHgWwIQAJQDCHEIcAhx/v8OAAAYAAgAAQAAAAAA"
+        "gIAliSTIvEkPAE8zw70AAIUkBQUFUi/G4LwYdBfjxYvxYjxkxmCG7KJIi8FK0dExRKgWLoMy"
+        "Iv/dPPjAKHCwceJ/wBI1IJwAYjzEDF0UEBE5HqlCRISDMyAiIggREREREREiMhERERERERER"
+        "ERERERERUaI4AIS1UIIAGHMpoeHgZgkIAmFAQW85kHqPBAEKkRM6Kl1DkCaHAyiI/wAG/DPq"
+        "bKSA7suISBUiIrg9BRERQYjAkoiIiIiIiIiIiIiIiIiIiIiIiAAAAAAAAJQkAA=="
+    ),
     "mp4": (
         "AAAAHGZ0eXBpc29tAAACAGlzb21pc28ybXA0MQAAA2ltb292AAAAbG12aGQAAAAAAAAA"
         "AAAAAAAAAAPoAAAAyAABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAA"
@@ -81,6 +106,12 @@ _DATA = {
 }
 
 FORMATS = tuple(_DATA)
+
+# Picture data alone, without a container to hold metadata, as many encoders write it.
+_DATA["bare.jxl"] = (
+        "/wpPBgEYAatyCQCACpVRxg1ezvV8+aHDYtrGdYa22rYAAAAAHsC/EsZme2GQEAA1yXh38a4R"
+        "JIQdIAb6MmtFgsYGjINrrTABED1UkgA="
+)
 
 
 def write_sample(path: str, kind: str) -> str:

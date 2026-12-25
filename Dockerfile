@@ -63,13 +63,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # tini: forwards SIGTERM so the exiftool child process shuts down cleanly.
 # perl: the slim image only ships perl-base, which lacks modules ExifTool uses.
+# libio-compress-brotli-perl: JPEG XL files usually hold compressed metadata,
+# which ExifTool can neither read nor write without it.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends tini perl \
+ && apt-get install -y --no-install-recommends tini perl libio-compress-brotli-perl \
  && rm -rf /var/lib/apt/lists/*
 
 # ExifTool follows its own symlink to find lib/, so a symlink on PATH works.
 COPY --from=exiftool /opt/exiftool /opt/exiftool
 RUN ln -s /opt/exiftool/exiftool /usr/local/bin/exiftool \
+ && perl -MIO::Compress::Brotli -MIO::Uncompress::Brotli -e 1 \
  && echo "ExifTool $(exiftool -ver)"
 
 # Unprivileged user. UID/GID 1000 matches `user: "1000:1000"` in compose.yml,
