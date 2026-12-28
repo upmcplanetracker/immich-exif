@@ -2,6 +2,20 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-exif/releases).
 
+## v1.2.8
+
+No breaking changes.
+
+**Security**
+
+- User, album and file names from Immich can no longer fake log lines or send control codes to the terminal of whoever reads the log.
+- When ExifTool fails, the log names the tags but not their values, which held coordinates and people's names.
+
+**Fixed**
+
+- With `XMP_SIDECAR=1`, files with names of more than about 210 bytes (70 Chinese or Japanese characters) failed in every cycle. They are written now, as are JPEGs with a `.heic` name of that length.
+- Names too long for ExifTool are skipped with one warning instead of failing in every cycle.
+
 ## v1.2.7
 
 No breaking changes, but the first run rechecks every JPEG XL file and writes to those that older versions missed.

@@ -4,10 +4,12 @@
   redirects and, on the way to a new host, drops only its own Authorization
   header; X-API-Key would go along to whatever host the redirect names.
 * RedactingFormatter masks the API keys and "user:password@" in everything
-  that is logged. requests puts the full URL into its error messages.
+  that is logged. requests puts the full URL into its error messages. It also
+  keeps names from Immich from breaking out of their log line.
 """
 import logging
 import re
+import unicodedata
 from typing import Any, Iterable, Optional
 from urllib.parse import urlsplit
 
@@ -56,8 +58,50 @@ def redact(text: str, secrets: Iterable[str] = ()) -> str:
     return _USERINFO_RE.sub(rf"\1{MASK}@", text)
 
 
+# Invisible characters that spell words in some scripts and join emoji.
+_JOINERS = "\u200c\u200d"
+
+
+def one_line(text: str) -> str:
+    """Return *text* as harmless text on one line.
+
+    File, user, album and person names come from Immich, where anyone who
+    shares an album can choose them. A line break in one could fake a log line,
+    a terminal escape clear or rewrite the screen, and a direction mark reverse
+    what follows it.
+    """
+    if text.isprintable():
+        return text
+    out = []
+    for char in text:
+        kind = unicodedata.category(char)
+        if kind in ("Cc", "Zl", "Zp", "Cs"):  # control, line and paragraph separators, half a character
+            out.append(" ")
+        elif kind != "Cf" or char in _JOINERS:
+            out.append(char)
+    return "".join(out)
+
+
+class _OneLine:
+    """A logging argument that stays on its line with %s. With %r it is shown as
+    before, because repr() already escapes what doesn't print."""
+
+    def __init__(self, value: Any):
+        self._value = value
+
+    def __str__(self) -> str:
+        return one_line(str(self._value))
+
+    def __repr__(self) -> str:
+        return repr(self._value)
+
+
 class RedactingFormatter(logging.Formatter):
-    """A Formatter whose whole output, tracebacks included, is redacted."""
+    """A Formatter whose whole output, tracebacks included, is redacted.
+
+    Values put into a message are kept on its line. Only the code's own text
+    (the run summary) and tracebacks have line breaks.
+    """
 
     def __init__(self, fmt: str, secrets: Iterable[str] = ()):
         super().__init__(fmt)
@@ -66,4 +110,10 @@ class RedactingFormatter(logging.Formatter):
             {s for s in secrets if len(s) >= _MIN_SECRET_LENGTH}, key=len, reverse=True)
 
     def format(self, record: logging.LogRecord) -> str:
+        if isinstance(record.args, tuple) and record.args:
+            # A copy: other handlers get the record as it was logged.
+            record = logging.makeLogRecord(record.__dict__)
+            record.args = tuple(
+                _OneLine(value) if isinstance(value, (str, BaseException)) else value
+                for value in record.args)
         return redact(super().format(record), self._secrets)

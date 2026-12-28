@@ -10,7 +10,7 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from src.face_fetcher import fetch_asset_faces
-from src.http_safety import RedactingFormatter, redact
+from src.http_safety import RedactingFormatter, one_line, redact
 from src.immich_client import ImmichApiClient, ImmichServerError
 
 KEY = "secret-key-Zq7X"
@@ -114,6 +114,42 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("ValueError", output)
         self.assertNotIn(KEY, output)
         self.assertNotIn("hunter2", output)
+
+
+class OneLineTests(unittest.TestCase):
+    """Names from Immich can't fake log lines or send terminal escapes."""
+
+    @staticmethod
+    def _format(message, *args, exc_info=None):
+        return RedactingFormatter("%(levelname)s - %(message)s", [KEY]).format(
+            logging.LogRecord("t", logging.INFO, __file__, 1, message, args, exc_info))
+
+    def test_name_with_a_line_break_stays_on_its_line(self):
+        for name in ("Eve\nERROR - fake", "Eve\r\nERROR", "Eve\u2028ERROR", "a\x1b[2Jb",
+                     "a\x85b", "a\u202eb"):
+            with self.subTest(name=name):
+                line = self._format("Account [%s] starting", name)
+                self.assertTrue(line.isprintable(), line)
+
+    def test_exception_text_stays_on_its_line(self):
+        self.assertNotIn("\n", self._format("Failed: %s", ValueError("a\nERROR - b")))
+
+    def test_repr_still_shows_the_characters(self):
+        self.assertIn("'a\\nb'", self._format("line break in %r", "a\nb"))
+
+    def test_other_text_numbers_and_own_line_breaks_are_unchanged(self):
+        self.assertEqual("INFO - RUN\nChecked: 3 of 4 (75.0%) for Köln 家族 👨\u200d👩\u200d👧",
+                         self._format("RUN\nChecked: %d of %d (%.1f%%) for %s", 3, 4, 75.0,
+                                      "Köln 家族 👨\u200d👩\u200d👧"))
+        self.assertEqual(one_line("plain"), "plain")
+
+    def test_key_is_masked_in_a_cleaned_argument(self):
+        self.assertNotIn(KEY, self._format("Failed: %s", f"x\n{KEY}"))
+
+    def test_the_record_itself_is_not_changed(self):
+        record = logging.LogRecord("t", logging.INFO, __file__, 1, "%s", ("a\nb",), None)
+        RedactingFormatter("%(message)s").format(record)
+        self.assertEqual(record.getMessage(), "a\nb")
 
 
 if __name__ == "__main__":

@@ -75,8 +75,7 @@ RUN ln -s /opt/exiftool/exiftool /usr/local/bin/exiftool \
  && perl -MIO::Compress::Brotli -MIO::Uncompress::Brotli -e 1 \
  && echo "ExifTool $(exiftool -ver)"
 
-# Unprivileged user. UID/GID 1000 matches `user: "1000:1000"` in compose.yml,
-# and a real passwd entry stops libpq from failing to look up the local user.
+# Unprivileged user. UID/GID 1000 matches `user: "1000:1000"` in compose.yml.
 ARG APP_UID=1000
 ARG APP_GID=1000
 RUN groupadd --gid "${APP_GID}" app \
