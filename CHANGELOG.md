@@ -6,6 +6,10 @@ Breaking changes and security fixes, newest first. For everything else, see the 
 
 No breaking changes.
 
+**New**
+
+- The first log line names the version, such as `Immich EXIF Writer v1.2.8 starting`.
+
 **Security**
 
 - User, album and file names from Immich can no longer fake log lines or send control codes to the terminal of whoever reads the log.

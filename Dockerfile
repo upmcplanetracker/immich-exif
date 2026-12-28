@@ -98,6 +98,10 @@ COPY LICENSE ./
 RUN mkdir -p /app/logs /app/state \
  && chown app:app /app/logs /app/state
 
+# Logged at startup. Late, because every build has another value.
+ARG APP_VERSION=
+ENV APP_VERSION=${APP_VERSION}
+
 USER app
 
 # Reports a stuck loop, and accounts that keep failing. See src/health.py.

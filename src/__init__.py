@@ -1,3 +1,6 @@
 """Writes metadata from Immich assets directly to exif."""
 
-__version__ = "1.1.10"
+import os
+
+# The release tag, set when the image is built (see APP_VERSION in the Dockerfile).
+__version__ = os.environ.get("APP_VERSION") or "development version"

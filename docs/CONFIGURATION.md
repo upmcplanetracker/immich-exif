@@ -762,6 +762,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t immich-exif .
 | `PYTHON_IMAGE` | `python:3.15-slim` | Base image for both build stages |
 | `APP_UID` | `1000` | UID of the unprivileged `app` user |
 | `APP_GID` | `1000` | GID of the unprivileged `app` group |
+| `APP_VERSION` | `development version` | Version named in the first log line; the published images set it to the release tag |
 | `EXIFTOOL_VERSION` | pinned in the `Dockerfile` | ExifTool release to install |
 | `EXIFTOOL_SHA256` | checksum of that release | SHA-256 of `Image-ExifTool-<version>.tar.gz`; the build fails if the download doesn't match |
 

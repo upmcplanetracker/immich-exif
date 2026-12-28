@@ -13,6 +13,7 @@ import time
 import traceback
 from typing import IO, List, Mapping, Optional
 
+from . import __version__
 from .config import Config
 from .exif_writer import ExifWriter
 from .health import Health, health_file
@@ -254,7 +255,7 @@ def main() -> int:
 
         api_keys = config.immich_api_keys
         logger.info("=" * 60)
-        logger.info("Immich EXIF Writer starting")
+        logger.info("Immich EXIF Writer %s starting", __version__)
         logger.info("URL: %s", config.immich_url)
         if config.path_mappings:
             logger.info(
