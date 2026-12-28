@@ -54,6 +54,18 @@ class LogPrivacyTests(TempDirCase):
             self.assertNotIn("91.2345", output)
             self.assertNotIn("20.6789", output)
 
+    def test_failed_write_names_the_tags_only(self):
+        writer = ExifWriter(dry_run=False, keep_backups=False, encode_faces=False)
+        with self.assertLogs("src.exif_writer", level="ERROR") as logs:
+            writer._log_execute_exception(
+                "metadata write", "/photos/a.jpg",
+                ["-overwrite_original", "-GPS:GPSLatitude=51.2345",
+                 "-XMP:PersonInImage+=Jane Doe", "/photos/a.jpg"], RuntimeError("died"))
+        output = "\n".join(logs.output)
+        self.assertIn("-GPS:GPSLatitude", output)
+        self.assertNotIn("51.2345", output)
+        self.assertNotIn("Jane Doe", output)
+
     def test_rejected_key_is_not_logged(self):
         pool = ApiKeyPool([BAD_KEY])
         with self.assertLogs("src.immich_client", level="WARNING") as logs:

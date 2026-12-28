@@ -58,7 +58,7 @@ services:
       # by other tools are kept; face regions (boxes) are never written.
       ENCODE_FACES: "0"
       # Immich's database is not used: immich-exif never changes Immich's
-      # stored checksums (see README, "Why Immich's checksum is left alone").
+      # stored checksums (see docs/CONFIGURATION.md, "The checksum problem").
 
     volumes:
       - ${HOME}/immich-exif/logs:/app/logs:rw   # must mount if you have LOG_TO_FILE: "1"

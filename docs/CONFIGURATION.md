@@ -42,7 +42,7 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 
 ## Changes from original repo
 
-Compared on **December 25, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.7**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
+Compared on **December 28, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.8**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
 
 | | Original | This fork |
 |---|---|---|
@@ -60,6 +60,7 @@ Compared on **December 25, 2026** with [jmathai/immich-exif](https://github.com/
 | Dry run, backups | No | Yes |
 | State | JSON; after a failed search page or file, the assets are usually not tried again until they change | SQLite; retry queue and a weekly full scan |
 | Secrets | API key printed at startup | Keys and URL passwords are kept out of the logs; the key isn't sent on when the Immich address redirects to another host |
+| Names from Immich in the log | As they are, so a line break in one can fake a log line | Kept on one line, without terminal control characters |
 | Container | Runs as root, ExifTool from Debian | Non-root, read-only root filesystem, health check, current ExifTool pinned by checksum |
 | Tests | None | Unit tests and tests in the finished image on every pull request |
 
@@ -262,7 +263,7 @@ docker compose up -d --force-recreate
 
 ## Configuration — Core Variables
 
-All configuration is via environment variables or a `.env` file. Real environment variables always override `.env`. Startup fails fast with a clear `ValueError` (and exit code 1) if a required variable is missing, a key is still the placeholder `YOUR_API_KEY_HERE`, `PATH_MAPPINGS` contains a malformed entry, `SYNC_INTERVAL` is not a positive integer, `LOG_LEVEL` is unknown, or an on/off setting has a value other than `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off` (an empty value means the default).
+All configuration is via environment variables or a `.env` file. Real environment variables always override `.env`. Startup fails fast with a clear `ValueError` (and exit code 1) if a required variable is missing, a key is still the placeholder `YOUR_API_KEY_HERE`, `PATH_MAPPINGS` contains a malformed entry, `SYNC_INTERVAL` is not a positive integer, `FULL_SCAN_INTERVAL` is negative or not an integer, `LOG_LEVEL` is unknown, or an on/off setting has a value other than `1`/`0`, `true`/`false`, `yes`/`no` or `on`/`off` (an empty value means the default).
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -277,7 +278,7 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `LOG_TO_FILE` | No | `1` | If `1`, writes logs to `LOG_FILE` and the console. If `0`, console only; no log directory required. |
 | `STATE_FILE` | No | `/app/state/sync_state.json` | Base path for sync state. Each Immich user gets their own SQLite database, `<name>.user-<user id>.sqlite3`. Keep it on a local disk: SQLite locking is unreliable on some network shares. See [Multi-User Sync](#multi-user-sync). |
 | `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files and state are left untouched. |
-| `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, ExifTool saves a `<file>_original` sibling before each edit. Set `0` only after you trust the tool. |
+| `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, keep the file as it was before the first edit as `<file>_original`. Set `0` only after you trust the tool. |
 | `XMP_SIDECAR` | No | `0` | If `1`, write `<file>.xmp` next to each file and never modify the originals. See [XMP Sidecars](#xmp-sidecars). |
 | `HEALTH_FILE` | No | `/tmp/immich-exif-health.json` | Status file for the [health check](#health-check). |
 | `ENCODE_FACES` | No | `0` | If `1`, fetches faces from Immich and writes the names of recognised people to `XMP:PersonInImage`. Face boxes are not written. The API key needs the `face.read` permission. See [Face Data](#face-data). |
@@ -383,9 +384,11 @@ The image has a `HEALTHCHECK` (every 5 minutes; `docker ps` or `podman ps` shows
 
 Set `EXIF_DRY_RUN=1` and every intended ExifTool command is logged at `INFO` with a `[DRY RUN]` prefix. Media files are not modified, asset metadata is not committed to the sync cache, the sync timestamp is not advanced, and the state file is not saved, renamed or moved aside (even if it is corrupt). You can inspect the output, disable dry-run, and re-run without losing any work.
 
+Dry-run lines, and `LOG_LEVEL=DEBUG`, show the values themselves: album and person names, descriptions and coordinates. Take them out before you share such a log. When a write fails, the log names the file and the tags, but not the values.
+
 ## Safety — Backups
 
-With the default `EXIF_KEEP_BACKUPS=1`, ExifTool saves a sibling `<original-name>_original` before each modification:
+With the default `EXIF_KEEP_BACKUPS=1`, a sibling `<original-name>_original` is saved before the first modification:
 
 ```text
 /photo/2023/IMG_1234.jpg           ← modified
@@ -438,6 +441,7 @@ Favorites are written as `XMP:Rating=5`. Unfavoriting removes the rating only if
 - **Immich's search API.** Each run reads Immich's version. From 3.2 on, the new `filter` search is used, because Immich 5 is to drop the old one; older servers get the old one. The log names the version and the search in use (`Immich 4.0.1: using the new API …`), and suggests an update if Immich is older than version 4. If the version can't be read, a small test search tells which one the server knows. Each run first checks that Immich really filters searches by album. If it doesn't (servers before v1.135), the run stops with a message instead of tagging every photo with every album.
 - **Files replaced or edited by other programs.** If you export an edited photo over the original, the tags `immich-exif` wrote are added back where they are missing. That waits until Immich has read the new file, so newer captions, dates or locations in it are never overwritten. External Libraries: after the next library scan. Uploaded files: after **Refresh metadata** on the photo. The check runs when Immich reports the photo as changed, or in the next [full scan](#full-scan). A rating other than 5 is kept.
 - **Line breaks in file names.** ExifTool can't be given such a name safely, so those files are skipped with a warning.
+- **Very long file names.** ExifTool adds 13 characters to the name while it works. Most filesystems allow 255 bytes (about 85 Chinese or Japanese characters), encrypted folders only 143. Files with no room left are skipped with a warning. With `XMP_SIDECAR=1` the limit is 4 lower, for `.xmp`.
 - **Files that can't take metadata** (damaged, mislabeled, read-only video formats) are skipped until the file itself changes, then written in full.
 - **Immich or storage failing mid-run.** After five failed assets in a row, a test request decides whether Immich is down; if so the run ends and the rest are queued. A state folder that can't be written stops the account before any photo is touched.
 - **ExifTool dying or hanging.** The file is queued for retry and ExifTool is restarted. It counts as hung after an hour without output.
@@ -719,7 +723,7 @@ Check `ENCODE_FACES=1` and the `face.read` permission first. Photos synced befor
 
 ### Startup fails with "must be 1/0, true/false, yes/no or on/off"
 
-An on/off setting (`EXIF_DRY_RUN`, `EXIF_KEEP_BACKUPS`, `ENCODE_FACES`, `LOG_TO_FILE`) has a value that isn't one of those. Older versions guessed; now startup stops so a typo can't silently turn dry-run or backups off.
+An on/off setting (`EXIF_DRY_RUN`, `EXIF_KEEP_BACKUPS`, `XMP_SIDECAR`, `ENCODE_FACES`, `LOG_TO_FILE`) has a value that isn't one of those. Older versions guessed; now startup stops so a typo can't silently turn dry-run or backups off.
 
 ### "Could not read state file … Skipping this account"
 
@@ -758,6 +762,7 @@ docker buildx build --platform linux/amd64,linux/arm64 -t immich-exif .
 | `PYTHON_IMAGE` | `python:3.15-slim` | Base image for both build stages |
 | `APP_UID` | `1000` | UID of the unprivileged `app` user |
 | `APP_GID` | `1000` | GID of the unprivileged `app` group |
+| `APP_VERSION` | `development version` | Version named in the first log line; the published images set it to the release tag |
 | `EXIFTOOL_VERSION` | pinned in the `Dockerfile` | ExifTool release to install |
 | `EXIFTOOL_SHA256` | checksum of that release | SHA-256 of `Image-ExifTool-<version>.tar.gz`; the build fails if the download doesn't match |
 

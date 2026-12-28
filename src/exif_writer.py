@@ -35,7 +35,7 @@
 #     fails (and is retried) instead of guessing; adds are idempotent.
 #   * Immich's stored checksum is never touched. It must keep matching the
 #     file as uploaded, or phone apps stop recognising the photo as backed up
-#     and upload it again (see README, "Why Immich's checksum is left alone").
+#     and upload it again (see docs/CONFIGURATION.md, "The checksum problem").
 #   * Faces (ENCODE_FACES=1, default 0): only XMP:PersonInImage is written.
 #     MWG RegionInfo is never written or cleared — a half-cleared RegionInfo
 #     crashes Immich's AssetExtractMetadata job (hasTaggedFaces).
@@ -146,7 +146,12 @@ EXIFTOOL_IDLE_TIMEOUT_SECONDS = 3600.0
 
 # ExifTool writes to '<file>_exiftool_tmp' and refuses to start if one is
 # already there. One older than this was left by a killed run.
+EXIFTOOL_TMP_SUFFIX = '_exiftool_tmp'
 STALE_EXIFTOOL_TMP_SECONDS = 600
+
+
+# Longest file name, in bytes, where the filesystem doesn't say.
+_DEFAULT_NAME_MAX = 255
 
 
 class KeywordReadError(Exception):
@@ -210,6 +215,33 @@ def _fsync_dir(path: str) -> None:
         os.close(fd)
 
 
+def _name_fits(path: str) -> bool:
+    """True if the filesystem takes a file name as long as that of *path*.
+
+    The limit counts bytes, and a Chinese or Japanese character has three, so
+    80 of them nearly fill the usual 255. Encrypted folders (eCryptfs, Synology)
+    stop at 143.
+    """
+    directory, name = os.path.split(path)
+    try:
+        limit = os.pathconf(directory or '.', 'PC_NAME_MAX')
+    except (OSError, ValueError):
+        limit = _DEFAULT_NAME_MAX
+    return len(os.fsencode(name)) <= limit
+
+
+def _hidden_path(directory: str, name: str, suffix: str) -> str:
+    """Return a fixed hidden path in *directory* for a temporary file of *name*.
+
+    A name that would get too long is replaced by its hash.
+    """
+    path = os.path.join(directory, f'.{name}{suffix}')
+    if _name_fits(path + EXIFTOOL_TMP_SUFFIX):
+        return path
+    digest = hashlib.sha256(os.fsencode(name)).hexdigest()[:32]
+    return os.path.join(directory, f'.{digest}{suffix}')
+
+
 def _atomic_copy(src: str, dst: str) -> None:
     """Copy *src* to *dst* so *dst* is either absent or complete.
 
@@ -223,7 +255,7 @@ def _atomic_copy(src: str, dst: str) -> None:
     """
     directory, name = os.path.split(dst)
     directory = directory or '.'
-    tmp = os.path.join(directory, f'.{name}.immich-exif.part')
+    tmp = _hidden_path(directory, name, '.immich-exif.part')
     try:
         if os.path.lexists(tmp):
             os.unlink(tmp)
@@ -369,7 +401,7 @@ def recover_interrupted_write(file_path: str) -> bool:
     Returns:
         True if *file_path* was restored. The backup is kept.
     """
-    original, tmp = file_path + '_original', file_path + '_exiftool_tmp'
+    original, tmp = file_path + '_original', file_path + EXIFTOOL_TMP_SUFFIX
     if os.path.lexists(file_path) or not (
             os.path.isfile(original) and os.path.isfile(tmp)):
         return False
@@ -642,6 +674,13 @@ class ExifWriter:
                            "name): %r", file_path)
             return False
 
+        if not _name_fits(self.target_path(file_path) + EXIFTOOL_TMP_SUFFIX):
+            # ExifTool works in '<file>_exiftool_tmp', so no retry can succeed.
+            self.last_write_skipped_format = True
+            logger.warning("Metadata write skipped (file name too long for "
+                           "ExifTool's temporary file): %s", file_path)
+            return False
+
         if self._sidecar:
             return self._write_sidecar(file_path, metadata, previous_metadata or {})
 
@@ -757,9 +796,9 @@ class ExifWriter:
         # Complete it under another name, so no half-made sidecar is ever seen.
         # Fixed name, for the reason given in _staging_path().
         directory, name = os.path.split(sidecar)
-        staging = os.path.join(directory, f'.{name}.immich-exif-staging{SIDECAR_SUFFIX}')
+        staging = _hidden_path(directory, name, f'.immich-exif-staging{SIDECAR_SUFFIX}')
         try:
-            for leftover in (staging, staging + '_exiftool_tmp'):
+            for leftover in (staging, staging + EXIFTOOL_TMP_SUFFIX):
                 if os.path.lexists(leftover):
                     os.unlink(leftover)
             with open(staging, 'x', encoding='utf-8') as handle:
@@ -906,7 +945,7 @@ class ExifWriter:
         Returns:
             True if the write can go ahead.
         """
-        tmp_path = file_path + '_exiftool_tmp'
+        tmp_path = file_path + EXIFTOOL_TMP_SUFFIX
         try:
             age = time.time() - os.path.getmtime(tmp_path)
         except FileNotFoundError:
@@ -937,7 +976,7 @@ class ExifWriter:
         External Library scan could import it as a new photo).
         """
         directory, name = os.path.split(file_path)
-        return os.path.join(directory, f'.{name}.immich-exif-staging.jpg')
+        return _hidden_path(directory, name, '.immich-exif-staging.jpg')
 
     def _write_jpeg_with_extension_override(
         self,
@@ -951,7 +990,7 @@ class ExifWriter:
         try:
             temp_path = self._staging_path(file_path)
             # ExifTool's own temp for the staging copy, if a run was killed.
-            for leftover in (temp_path, temp_path + '_exiftool_tmp'):
+            for leftover in (temp_path, temp_path + EXIFTOOL_TMP_SUFFIX):
                 if os.path.lexists(leftover):
                     logger.warning("Removing leftover staging file %s", leftover)
                     os.unlink(leftover)
@@ -976,8 +1015,8 @@ class ExifWriter:
 
             if self._keep_backups:
                 # Like ExifTool, keep the first backup: it is the file as it
-                # was before immich-exif ever wrote to it (see README,
-                # "Stopping immich-exif").
+                # was before immich-exif ever wrote to it (see
+                # docs/CONFIGURATION.md, "Stopping immich-exif").
                 self._set_aside_foreign_backup(file_path)
                 _ensure_backup(file_path)
 
@@ -1133,9 +1172,12 @@ class ExifWriter:
             "ExifTool failure diagnostics for %s — "
             "exit status: %r; stdout: %r; stderr: %r; "
             "exception type: %s; exception args: %r; "
-            "CLI arguments: %r",
+            "tags: %r",
             file_path, status, stdout, stderr,
-            type(exception).__name__, exception.args, cli_params,
+            type(exception).__name__, exception.args,
+            # Without the values: they say who is in a photo and where it was
+            # taken, and logs get shared.
+            [arg.split('=', 1)[0] for arg in cli_params[:-1]],
         )
 
     # ----- output inspection -----
