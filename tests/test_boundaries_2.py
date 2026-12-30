@@ -74,6 +74,18 @@ class RealExifToolTests(TempDirCase):
         self.addCleanup(writer.close)
         return writer
 
+    def test_too_old_exiftool_is_refused(self):
+        writer = self.writer()
+        self.assertRegex(writer.check_exiftool(), r"^\d+\.\d+")
+        for version, ok in (("12.99", False), ("13.00", True), ("14.01", True)):
+            writer._et = mock.Mock(running=True, version=version)
+            with self.subTest(version):
+                if ok:
+                    self.assertEqual(writer.check_exiftool(), version)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "12.99 is too old: 13.00"):
+                        writer.check_exiftool()
+
     def test_every_format_gets_every_tag(self):
         # HEIC, AVIF, WebP and GIF used to lose album names, videos favorites
         # and GPS, all reported as success.

@@ -287,6 +287,7 @@ def main() -> int:
             encode_faces=config.encode_faces,
             sidecar=config.xmp_sidecar,
         )
+        logger.info("ExifTool %s", exif_writer.check_exiftool())
         health = Health(health_file())
         run_number = 0
         heartbeat = Heartbeat()

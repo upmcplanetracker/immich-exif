@@ -44,6 +44,7 @@ import hashlib
 import logging
 import math
 import os
+import re
 import select
 import shutil
 import tempfile
@@ -421,6 +422,11 @@ def recover_interrupted_write(file_path: str) -> bool:
     return True
 
 
+# Older ones don't know "-api StructFormat=JSONQ". An album called "2024" then
+# reads back as the number 2024, so it never compares equal and can't be removed.
+MIN_EXIFTOOL = (13, 0)
+
+
 class ExifWriter:
     def __init__(self, dry_run: Optional[bool] = None,
                  keep_backups: Optional[bool] = None,
@@ -485,6 +491,19 @@ class ExifWriter:
             self._et = ExifToolHelper(
                 common_args=['-m', '-charset', 'iptc=UTF8'])
         return self._et
+
+    def check_exiftool(self) -> str:
+        """Return ExifTool's version. Raises RuntimeError when it is too old."""
+        et = self._get_et()
+        if not et.running:
+            et.run()
+        version = et.version
+        numbers = tuple(int(n) for n in re.findall(r"\d+", version)[:2])
+        if numbers < MIN_EXIFTOOL:
+            raise RuntimeError(
+                f"ExifTool {version} is too old: {MIN_EXIFTOOL[0]}.{MIN_EXIFTOOL[1]:02d} or newer "
+                "is needed (https://exiftool.org/install.html). The container image has its own.")
+        return version
 
     def close(self) -> None:
         if self._et is not None:
