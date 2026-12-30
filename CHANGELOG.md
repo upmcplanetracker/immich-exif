@@ -8,7 +8,7 @@ No breaking changes for the image.
 
 **Fixed**
 
-- Outside the image, ExifTool older than 13.00 was accepted, and the docs said 12.57 was enough. With one of those, album names that look like numbers (`2024`) were read back wrongly and never removed again. The sync now stops at startup and names the version it found.
+- Outside the image, ExifTool older than 13.00 was accepted, and the docs said 12.57 was enough. With one of those, album names that look like numbers (`2024`) were read back wrongly and never removed again. The sync now stops at startup and names the version it found, or says that ExifTool is missing.
 
 ## v1.2.9
 

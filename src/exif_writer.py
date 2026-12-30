@@ -493,8 +493,13 @@ class ExifWriter:
         return self._et
 
     def check_exiftool(self) -> str:
-        """Return ExifTool's version. Raises RuntimeError when it is too old."""
-        et = self._get_et()
+        """Return ExifTool's version. Raises RuntimeError when it is missing or too old."""
+        try:
+            et = self._get_et()
+        except FileNotFoundError:
+            raise RuntimeError(
+                "ExifTool is not installed or not in PATH (https://exiftool.org/install.html). "
+                "The container image has its own.") from None
         if not et.running:
             et.run()
         version = et.version

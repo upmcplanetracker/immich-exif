@@ -67,6 +67,13 @@ class TempDirCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------- real ExifTool
+class MissingExifToolTests(unittest.TestCase):
+    def test_missing_exiftool_is_named(self):
+        with mock.patch("src.exif_writer.ExifToolHelper", side_effect=FileNotFoundError("exiftool")):
+            with self.assertRaisesRegex(RuntimeError, "ExifTool is not installed"):
+                ExifWriter(dry_run=True).check_exiftool()
+
+
 @needs_exiftool
 class RealExifToolTests(TempDirCase):
     def writer(self, keep_backups=False):
