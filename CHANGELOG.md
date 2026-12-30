@@ -2,6 +2,12 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-exif/releases).
 
+## v1.2.9
+
+No breaking changes, and the app works as before.
+
+- A weekly Trivy scan of the dependencies and the image now runs on GitHub, so new vulnerabilities are noticed between releases.
+
 ## v1.2.8
 
 No breaking changes.
