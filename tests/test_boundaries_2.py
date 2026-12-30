@@ -67,12 +67,31 @@ class TempDirCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------- real ExifTool
+class MissingExifToolTests(unittest.TestCase):
+    def test_missing_exiftool_is_named(self):
+        with mock.patch("src.exif_writer.ExifToolHelper", side_effect=FileNotFoundError("exiftool")):
+            with self.assertRaisesRegex(RuntimeError, "ExifTool is not installed"):
+                ExifWriter(dry_run=True).check_exiftool()
+
+
 @needs_exiftool
 class RealExifToolTests(TempDirCase):
     def writer(self, keep_backups=False):
         writer = ExifWriter(dry_run=False, keep_backups=keep_backups, encode_faces=False)
         self.addCleanup(writer.close)
         return writer
+
+    def test_too_old_exiftool_is_refused(self):
+        writer = self.writer()
+        self.assertRegex(writer.check_exiftool(), r"^\d+\.\d+")
+        for version, ok in (("12.99", False), ("13.00", True), ("14.01", True)):
+            writer._et = mock.Mock(running=True, version=version)
+            with self.subTest(version):
+                if ok:
+                    self.assertEqual(writer.check_exiftool(), version)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "12.99 is too old: 13.00"):
+                        writer.check_exiftool()
 
     def test_every_format_gets_every_tag(self):
         # HEIC, AVIF, WebP and GIF used to lose album names, videos favorites

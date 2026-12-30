@@ -5,6 +5,7 @@ Run from the repository root:  python -m unittest discover -s tests -t .
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -74,6 +75,8 @@ class LogPrivacyTests(TempDirCase):
         with self.assertRaises(ImmichAuthError):
             pool.current()
 
+    # The app stops at startup without ExifTool. CI runs this one in the image.
+    @unittest.skipUnless(shutil.which("exiftool"), "exiftool not installed")
     def test_whole_cycle_never_logs_part_of_a_key(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeImmich)
         self.addCleanup(server.server_close)

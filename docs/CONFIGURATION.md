@@ -42,7 +42,7 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 
 ## Changes from original repo
 
-Compared on **December 28, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.9**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
+Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.10**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
 
 | | Original | This fork |
 |---|---|---|
@@ -120,7 +120,7 @@ Provides direct read/write access to the original media files on disk — both I
 - A running Immich instance (v1.135 or later) with one or more API keys from **User Settings → API Keys**. You likely only need `asset.read`, `album.read` and `user.read` permissions, plus `face.read` if you enable `ENCODE_FACES`. `user.read` is required: it identifies which Immich user owns the key, so each key only writes that user's own files (and the logs show the account's name). An account whose key lacks it is skipped with an error. Open an issue if you discover otherwise.
 - The Immich upload directory and any External Library directories bind-mounted into the container with read/write access.
 - Network access from the container to `immich-server` (API) — normally by sharing Immich's container network.
-- ExifTool ≥ 12.57. The provided Dockerfile installs the release pinned in `EXIFTOOL_VERSION` (see [ExifTool version](#exiftool-version)).
+- ExifTool 13.00 or newer; the sync stops at startup with an older one, such as those in Debian 12 and Ubuntu 24.04. The provided Dockerfile installs the release pinned in `EXIFTOOL_VERSION` (see [ExifTool version](#exiftool-version)).
 - Python 3.10 or newer when running outside Docker (the image uses Python 3.15).
 
 ## Quick Start
@@ -796,7 +796,8 @@ Tests run first (the **CI** workflow, which also runs on every pull request, ins
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-# Requires exiftool on PATH: https://exiftool.org/install.html
+# Requires exiftool 13.00 or newer on PATH (Debian 12 and Ubuntu 24.04 have older ones):
+# https://exiftool.org/install.html
 
 cp .env.example .env
 $EDITOR .env
