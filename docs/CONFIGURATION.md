@@ -42,7 +42,7 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 
 ## Changes from original repo
 
-Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.2.10**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
+Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.3.0**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
 
 | | Original | This fork |
 |---|---|---|
@@ -52,7 +52,7 @@ Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/
 | Settings | YAML file, some environment variables | Environment variables or `.env` only |
 | Library paths | One media folder | Upload library and External Libraries, optional path mappings |
 | JPEG XL | Album names are lost: they go to a tag the format can't hold | Written, also when the file's metadata is compressed |
-| Keywords | All existing keywords are replaced by the album names | Only its own keywords are added or removed |
+| Keywords | All existing keywords are replaced by the album names | Only its own keywords are added or removed; optionally only added |
 | GPS | Coordinates without N/S/E/W | With direction, so places in the south and west are right |
 | Dates | Written as Immich sends them | Converted to the photo's own time zone |
 | Faces | No | Optional names in `XMP:PersonInImage` |
@@ -65,6 +65,8 @@ Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/
 | Tests | None | Unit tests and tests in the finished image on every pull request |
 
 Both edit the original files by default, with the same [checksum problem](#checksums).
+
+Every Monday, [a workflow](../.github/workflows/upstream.yml) opens an issue here if the original has changed since. After comparing, update this section and `COMPARED` in that file.
 
 ## Data Sources
 
@@ -280,6 +282,7 @@ All configuration is via environment variables or a `.env` file. Real environmen
 | `EXIF_DRY_RUN` | No | `0` | If `1`, log all intended writes and modify nothing — files and state are left untouched. |
 | `EXIF_KEEP_BACKUPS` | No | `1` | If `1`, keep the file as it was before the first edit as `<file>_original`. Set `0` only after you trust the tool. |
 | `XMP_SIDECAR` | No | `0` | If `1`, write `<file>.xmp` next to each file and never modify the originals. See [XMP Sidecars](#xmp-sidecars). |
+| `KEEP_KEYWORDS` | No | `0` | If `1`, album names are only added as keywords, never removed. See [Keyword Handling](#safety--keyword-handling). |
 | `HEALTH_FILE` | No | `/tmp/immich-exif-health.json` | Status file for the [health check](#health-check). |
 | `ENCODE_FACES` | No | `0` | If `1`, fetches faces from Immich and writes the names of recognised people to `XMP:PersonInImage`. Face boxes are not written. The API key needs the `face.read` permission. See [Face Data](#face-data). |
 | ~~`CHECKSUM_REPAIR`~~ | — | — | Removed. If still set to `1`, a warning is logged and it is ignored. See [The checksum problem](#checksums). |
@@ -417,6 +420,11 @@ Keyword writes are surgical, not destructive:
 - Removes only keywords that (a) are on disk _and_ (b) were recorded as written by us on the previous run (from `STATE_FILE`)
 - Adds any new albums as keywords
 - Keywords added manually in Lightroom, digiKam, etc. are **never** removed, unless one has the same name as an album: taking the photo out of that album removes it
+
+**Only add, never remove:** with `KEEP_KEYWORDS=1`, a photo keeps the keyword of an album it was taken out of, or that was deleted. A renamed album leaves both names. Files that would only lose a keyword aren't written at all.
+
+- Keywords kept this way stay for good: after going back to `0`, `immich-exif` no longer counts them as its own.
+- Only album keywords are kept. Names of people (`ENCODE_FACES=1`) are still corrected when you correct them in Immich.
 
 Where album names go depends on what the format can hold:
 
@@ -696,7 +704,7 @@ Videos are tagged with `XMP:Subject`. Some tools only read `QuickTime:Keywords`.
 
 ### Photos suddenly have fewer keywords
 
-Keywords were removed because they matched both the on-disk state and the previous album list in the state file. If a user-added keyword happens to match an album name you've since removed in Immich, it will be removed — that is the inherent trade-off of surgical diffing. For "add only, never remove" behaviour, remove the `to_remove` block from `_keyword_params` in `exif_writer.py`.
+Keywords were removed because they matched both the on-disk state and the previous album list in the state file. If a user-added keyword happens to match an album name you've since removed in Immich, it will be removed — that is the inherent trade-off of surgical diffing. To only add and never remove, set [`KEEP_KEYWORDS=1`](#safety--keyword-handling).
 
 ### Immich reports checksum mismatches
 
@@ -723,7 +731,7 @@ Check `ENCODE_FACES=1` and the `face.read` permission first. Photos synced befor
 
 ### Startup fails with "must be 1/0, true/false, yes/no or on/off"
 
-An on/off setting (`EXIF_DRY_RUN`, `EXIF_KEEP_BACKUPS`, `XMP_SIDECAR`, `ENCODE_FACES`, `LOG_TO_FILE`) has a value that isn't one of those. Older versions guessed; now startup stops so a typo can't silently turn dry-run or backups off.
+An on/off setting (`EXIF_DRY_RUN`, `EXIF_KEEP_BACKUPS`, `XMP_SIDECAR`, `KEEP_KEYWORDS`, `ENCODE_FACES`, `LOG_TO_FILE`) has a value that isn't one of those. Older versions guessed; now startup stops so a typo can't silently turn dry-run or backups off.
 
 ### "Could not read state file … Skipping this account"
 

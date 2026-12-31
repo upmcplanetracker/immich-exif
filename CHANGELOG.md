@@ -2,6 +2,14 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-exif/releases).
 
+## v1.3.0
+
+No breaking changes.
+
+**New**
+
+- `KEEP_KEYWORDS=1` only adds album names as keywords and never removes them. Off by default. [Details](docs/CONFIGURATION.md#safety--keyword-handling)
+
 ## v1.2.10
 
 No breaking changes for the image.

@@ -113,6 +113,43 @@ class ExifWriterBoundaryTests(unittest.TestCase):
         params = writer._keyword_params(self.photo, {"albums": ["Trip"]}, {}, False)
         self.assertEqual(params, ["-IPTC:Keywords-=Trip", "-IPTC:Keywords+=Trip"])
 
+    def test_keep_keywords_only_adds(self):
+        before, after = {"albums": ["Old", "Trip"]}, {"albums": ["New", "Trip"]}
+        on_disk = {"IPTC:Keywords": ["Old", "Trip", "Mine"]}
+
+        def params(keep, current=after, previous=before, recheck=False):
+            writer = ExifWriter(dry_run=False, keep_backups=False,
+                                encode_faces=False, keep_keywords=keep)
+            writer._et = _FakeEt([], keywords=on_disk)
+            return writer._keyword_params(self.photo, current, previous, False, recheck)
+
+        add = ["-IPTC:Keywords-=New", "-IPTC:Keywords+=New"]
+        self.assertEqual(params(False), ["-IPTC:Keywords-=Old", *add])
+        self.assertEqual(params(True), add)
+        # Out of its last album: nothing to write, so the file isn't touched.
+        self.assertEqual(params(False, {"albums": []}), ["-IPTC:Keywords-=Old", "-IPTC:Keywords-=Trip"])
+        self.assertEqual(params(True, {"albums": []}), [])
+        # A replaced file gets its keywords back in either case.
+        self.assertEqual(params(True, after, after, recheck=True), add)
+
+    def test_keep_keywords_leaves_faces_alone(self):
+        writer = ExifWriter(dry_run=False, keep_backups=False,
+                            encode_faces=True, keep_keywords=True)
+        writer._et = _FakeEt([], keywords={"XMP:PersonInImage": ["Wrong Person"]})
+        face = [{"name": "Wrong Person"}]
+        self.assertEqual(
+            writer._face_params(self.photo, {"faces": []}, {"faces": face}, False),
+            ["-XMP:PersonInImage-=Wrong Person"])
+
+    def test_a_photo_out_of_its_album_is_up_to_date_without_a_write(self):
+        fake = _FakeEt([])
+        writer = ExifWriter(dry_run=False, keep_backups=False,
+                            encode_faces=False, keep_keywords=True)
+        writer._et = fake
+        self.assertTrue(writer.write_metadata(self.photo, {"albums": []}, {"albums": ["Trip"]}))
+        self.assertFalse(writer.last_write_modified_file)
+        self.assertEqual(fake.calls, [])
+
     def test_stale_exiftool_tmp_is_removed(self):
         tmp = self.photo + "_exiftool_tmp"
         with open(tmp, "wb") as fh:

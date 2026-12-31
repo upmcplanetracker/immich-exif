@@ -431,7 +431,8 @@ class ExifWriter:
     def __init__(self, dry_run: Optional[bool] = None,
                  keep_backups: Optional[bool] = None,
                  encode_faces: Optional[bool] = None,
-                 sidecar: Optional[bool] = None):
+                 sidecar: Optional[bool] = None,
+                 keep_keywords: Optional[bool] = None):
         self._dry_run = (_env_bool('EXIF_DRY_RUN', False)
                          if dry_run is None else dry_run)
         self._keep_backups = (_env_bool('EXIF_KEEP_BACKUPS', True)
@@ -442,6 +443,8 @@ class ExifWriter:
                               if encode_faces is None else encode_faces)
         self._sidecar = (_env_bool('XMP_SIDECAR', False)
                          if sidecar is None else sidecar)
+        self._keep_keywords = (_env_bool('KEEP_KEYWORDS', False)
+                               if keep_keywords is None else keep_keywords)
         self._et: Optional[ExifToolHelper] = None
         self.last_write_skipped_format: bool = False
         # True only when the most recent write_metadata() call changed the
@@ -464,6 +467,9 @@ class ExifWriter:
                 "overwritten after successful staged writes.")
         if self._encode_faces:
             logger.info("ExifWriter: face encoding enabled (ENCODE_FACES=1)")
+        if self._keep_keywords:
+            logger.info("ExifWriter: album keywords are only added, never "
+                        "removed (KEEP_KEYWORDS=1)")
 
     @property
     def dry_run(self) -> bool:
@@ -1393,6 +1399,11 @@ class ExifWriter:
 
         if current == prev and not (recheck and current):
             return []
+        if self._keep_keywords:
+            # Only what is in prev can be removed.
+            prev = []
+            if not current:
+                return []
 
         if is_video or self._lacks_iptc(file_path):
             return self._list_tag_params(file_path, 'XMP:Subject', current, prev)
