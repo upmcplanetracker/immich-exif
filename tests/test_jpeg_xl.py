@@ -26,7 +26,7 @@ class WriterTests(EngineCase):
         self.assertTrue(self.writer().write_metadata(path, META, {}))
         tags = read_tags(path)
         self.assertEqual(sorted(map(str, tags["Subject"])), ["2024.10", "Trip"])
-        self.assertEqual(exiftool("-s3", "-Artist", "-Label", path).split(), ["Eric", "Mine"])
+        self.assertEqual(exiftool("-s3", "-Artist", "-Label", path).split(), ["Anna", "Mine"])
         self.assertEqual(float(tags["Rating"]), 5)
 
     def test_backup_stays_the_file_as_it_was(self):
