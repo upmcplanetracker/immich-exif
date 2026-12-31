@@ -5,7 +5,7 @@
 # IMMICH_API_KEY (the two names are interchangeable; keys from both are merged).
 # Optional: PATH_MAPPINGS (comma/newline-separated 'immich_prefix=local_prefix' pairs).
 # On/off settings (EXIF_DRY_RUN, EXIF_KEEP_BACKUPS, ENCODE_FACES, XMP_SIDECAR,
-# LOG_TO_FILE) accept 1/0, true/false, yes/no, on/off; anything else stops startup.
+# KEEP_KEYWORDS, LOG_TO_FILE) accept 1/0, true/false, yes/no, on/off; anything else stops startup.
 import os
 import re
 import threading
@@ -109,6 +109,7 @@ class Config:
                 'keep_backups': env_bool('EXIF_KEEP_BACKUPS', True),
                 'encode_faces': env_bool('ENCODE_FACES', False),
                 'xmp_sidecar': env_bool('XMP_SIDECAR', False),
+                'keep_keywords': env_bool('KEEP_KEYWORDS', False),
             },
             'logging': {
                 'level': (os.environ.get('LOG_LEVEL') or 'INFO').strip().upper(),
@@ -203,6 +204,10 @@ class Config:
     @property
     def xmp_sidecar(self) -> bool:
         return self._config['writer']['xmp_sidecar']
+
+    @property
+    def keep_keywords(self) -> bool:
+        return self._config['writer']['keep_keywords']
 
     @property
     def dry_run(self) -> bool:

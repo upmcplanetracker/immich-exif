@@ -286,6 +286,7 @@ def main() -> int:
             keep_backups=config.keep_backups,
             encode_faces=config.encode_faces,
             sidecar=config.xmp_sidecar,
+            keep_keywords=config.keep_keywords,
         )
         logger.info("ExifTool %s", exif_writer.check_exiftool())
         health = Health(health_file())

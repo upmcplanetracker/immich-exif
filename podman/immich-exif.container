@@ -45,6 +45,8 @@ Environment=EXIF_DRY_RUN=1
 Environment=EXIF_KEEP_BACKUPS=1
 # 1 writes <file>.xmp next to each file and never edits the originals.
 Environment=XMP_SIDECAR=0
+# 1 keeps an album's keyword on a photo that leaves the album.
+Environment=KEEP_KEYWORDS=0
 # Recheck every asset this often (seconds); 0 is never.
 Environment=FULL_SCAN_INTERVAL=604800
 Environment=LOG_FILE=/app/logs/exif-writer.log
