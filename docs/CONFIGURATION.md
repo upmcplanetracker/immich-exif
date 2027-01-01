@@ -42,7 +42,7 @@ Immich stores metadata — album memberships, ratings, descriptions, GPS — in 
 
 ## Changes from original repo
 
-Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.3.1**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
+Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/jmathai/immich-exif) at `2c82bd2` (January 26, 2026, the latest commit on its `main` branch). The fork's version is **v1.3.2**; the original has no version numbers. The idea and the overall structure are the original's; most of the code has been rewritten.
 
 | | Original | This fork |
 |---|---|---|
@@ -61,7 +61,7 @@ Compared on **December 30, 2026** with [jmathai/immich-exif](https://github.com/
 | State | JSON; after a failed search page or file, the assets are usually not tried again until they change | SQLite; retry queue and a weekly full scan |
 | Secrets | API key printed at startup | Keys and URL passwords are kept out of the logs; the key isn't sent on when the Immich address redirects to another host |
 | Names from Immich in the log | As they are, so a line break in one can fake a log line | Kept on one line, without terminal control characters |
-| Container | Runs as root, ExifTool from Debian | Non-root, read-only root filesystem, health check, current ExifTool pinned by checksum |
+| Container | Runs as root, ExifTool from Debian | Non-root, read-only root filesystem, health check, base image and current ExifTool pinned by checksum |
 | Tests | None | Unit tests and tests in the finished image on every pull request |
 
 Both edit the original files by default, with the same [checksum problem](#checksums).
@@ -767,7 +767,6 @@ docker buildx build --platform linux/amd64,linux/arm64 -t immich-exif .
 
 | Argument | Default | Purpose |
 |---|---|---|
-| `PYTHON_IMAGE` | `python:3.15-slim` | Base image for both build stages |
 | `APP_UID` | `1000` | UID of the unprivileged `app` user |
 | `APP_GID` | `1000` | GID of the unprivileged `app` group |
 | `APP_VERSION` | `development version` | Version named in the first log line; the published images set it to the release tag |
