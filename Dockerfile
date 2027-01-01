@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1
 
 # Base image for both stages. Every runtime dependency (requests, PyExifTool,
-# python-dotenv) supports this version on amd64 and arm64.
-ARG PYTHON_IMAGE=python:3.15-slim
+# python-dotenv) supports this version on amd64 and arm64. It is pinned to a
+# digest, which Dependabot keeps current: not in an ARG, which it doesn't
+# update. Both FROM lines must name the same one.
 
 # -----------------------------------------------------------------------------
 # Stage 1: fetch the pinned ExifTool release.
@@ -11,7 +12,7 @@ ARG PYTHON_IMAGE=python:3.15-slim
 # script plus its `lib/` directory, so nothing needs compiling (no `make`).
 # Doing the download in its own stage keeps curl out of the final image.
 # -----------------------------------------------------------------------------
-FROM ${PYTHON_IMAGE} AS exiftool
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a AS exiftool
 
 # Pinned ExifTool version and the SHA-256 of its tarball, as published in
 # https://exiftool.org/checksums-<version>.txt. Bumped by the "Update
@@ -53,7 +54,7 @@ RUN set -eu; \
 # -----------------------------------------------------------------------------
 # Stage 2: runtime image.
 # -----------------------------------------------------------------------------
-FROM ${PYTHON_IMAGE}
+FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \

@@ -2,6 +2,14 @@
 
 Breaking changes and security fixes, newest first. For everything else, see the [releases](https://github.com/upmcplanetracker/immich-exif/releases).
 
+## v1.3.2
+
+No breaking changes, and the app works as before.
+
+- The base images are pinned to a digest, so a new build can't pick up a changed one unnoticed. Dependabot proposes the updates.
+- Dependabot waits a week before it proposes a new version, because hijacked releases are usually found within days. Security updates do not wait.
+- If you build the image yourself: the build argument `PYTHON_IMAGE` is gone. Dependabot can't update an image named in an argument, so the two `FROM` lines name it now.
+
 ## v1.3.1
 
 No breaking changes, and the app works as before.
